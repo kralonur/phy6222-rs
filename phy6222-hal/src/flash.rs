@@ -1,0 +1,245 @@
+//! On-chip SPI NOR flash (512 KB).
+//!
+//! Reads go through the XIP window; [`read`] needs no driver instance, so
+//! factory data can be read anywhere. Erase and program go through the SPIF
+//! controller with interrupts disabled; they cannot stall instruction
+//! fetches because the image runs from SRAM (`link.x`).
+//!
+//! [`Flash`] implements the `embedded-storage` NOR flash traits.
+
+use crate::pac;
+use crate::{Peri, peripherals, rom};
+use core::marker::PhantomData;
+use core::ptr::read_volatile;
+use embedded_storage::nor_flash::{
+    ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash, check_erase, check_read, check_write,
+};
+
+/// Flash size in bytes.
+pub const SIZE: u32 = 0x8_0000;
+/// Erase unit.
+pub const SECTOR: u32 = 0x1000;
+const PAGE: u32 = 0x100;
+/// XIP window base.
+const XIP_BASE: u32 = 0x1100_0000;
+
+const CMD_RDSR: u8 = 0x05;
+const CMD_WREN: u8 = 0x06;
+const CMD_WRSR: u8 = 0x01;
+const CMD_SE: u8 = 0x20;
+const WIP: u8 = 1;
+const WEL: u8 = 2;
+const PROTECTION: u8 = 0x7C;
+
+fn wait_idle() -> Result<(), Error> {
+    for _ in 0..100_000u32 {
+        if pac::SPIF.config().read().idle() && !pac::SPIF.fcmd().read().busy() {
+            return Ok(());
+        }
+    }
+    Err(Error::Timeout)
+}
+
+fn read_status() -> Result<u8, Error> {
+    wait_idle()?;
+    pac::SPIF.fcmd().write(|w| {
+        w.set_opcode(CMD_RDSR);
+        w.set_rden(true);
+        w.set_execute(true);
+    });
+    wait_idle()?;
+    Ok(pac::SPIF.fcmd_rddata(0).read() as u8)
+}
+
+fn wait_status_clear(mask: u8) -> Result<u8, Error> {
+    for _ in 0..400_000u32 {
+        let sr = read_status()?;
+        if sr & mask == 0 {
+            return Ok(sr);
+        }
+    }
+    Err(Error::Timeout)
+}
+
+fn write_enable() -> Result<(), Error> {
+    pac::SPIF.fcmd().write(|w| {
+        w.set_opcode(CMD_WREN);
+        w.set_execute(true);
+    });
+    if read_status()? & WEL == 0 {
+        return Err(Error::WriteEnable);
+    }
+    Ok(())
+}
+
+/// Clears block protection if set.
+fn unlock() -> Result<(), Error> {
+    if wait_status_clear(WIP)? & PROTECTION != 0 {
+        write_enable()?;
+        pac::SPIF.fcmd_wrdata(0).write_value(0);
+        pac::SPIF.fcmd().write(|w| {
+            w.set_opcode(CMD_WRSR);
+            w.set_wren(true);
+            w.set_execute(true);
+        });
+        if wait_status_clear(WIP)? & PROTECTION != 0 {
+            return Err(Error::Protected);
+        }
+    }
+    Ok(())
+}
+
+/// Interrupts off and cache bypassed while the flash is busy.
+fn exclusive<R>(f: impl FnOnce() -> R) -> R {
+    critical_section::with(|_| cache_bypassed(f))
+}
+
+fn cache_bypassed<R>(f: impl FnOnce() -> R) -> R {
+    let saved = pac::PCR.cache_bypass().read();
+    pac::PCR.cache_bypass().write(|w| w.set_bypass(true));
+    let r = f();
+    pac::PCR.cache_bypass().write_value(saved);
+    r
+}
+
+fn xip_address(off: u32) -> u32 {
+    XIP_BASE + (off & (SIZE - 1))
+}
+
+/// Reads `dst.len()` bytes at flash offset `off` (wrapping at [`SIZE`]).
+pub fn read(off: u32, dst: &mut [u8]) {
+    cache_bypassed(|| {
+        for (i, d) in dst.iter_mut().enumerate() {
+            // Keep every volatile read inside the XIP window, including at a wrap.
+            let src = xip_address(off.wrapping_add(i as u32)) as *const u8;
+            *d = unsafe { read_volatile(src) };
+        }
+    })
+}
+
+fn erase_sector(off: u32) -> Result<(), Error> {
+    exclusive(|| {
+        unlock()?;
+        write_enable()?;
+        pac::SPIF.fcmd_addr().write_value(off);
+        pac::SPIF.fcmd().write(|w| {
+            w.set_opcode(CMD_SE);
+            w.set_addren(true);
+            w.set_addrlen(2); // Three address bytes.
+            w.set_execute(true);
+        });
+        wait_status_clear(WIP | WEL)?;
+        Ok(())
+    })
+}
+
+fn program(mut off: u32, mut src: &[u8]) -> Result<(), Error> {
+    exclusive(|| {
+        unlock()?;
+        while !src.is_empty() {
+            // never cross a page boundary in one program
+            let n = (src.len() as u32).min(PAGE - (off & (PAGE - 1)));
+            let status = unsafe { rom::spif_write(XIP_BASE | off, src.as_ptr() as *mut u8, n) };
+            wait_status_clear(WIP)?;
+            if status != 0 {
+                return Err(Error::Program(status));
+            }
+            off += n;
+            src = &src[n as usize..];
+        }
+        Ok(())
+    })
+}
+
+/// Flash operation error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// An unaligned or out-of-bounds request.
+    Request(NorFlashErrorKind),
+    /// The controller or flash stayed busy.
+    Timeout,
+    /// The flash did not set its write-enable latch.
+    WriteEnable,
+    /// The flash refused to clear block protection.
+    Protected,
+    /// The ROM program routine returned a nonzero status.
+    Program(i32),
+}
+
+impl NorFlashError for Error {
+    fn kind(&self) -> NorFlashErrorKind {
+        match *self {
+            Self::Request(kind) => kind,
+            _ => NorFlashErrorKind::Other,
+        }
+    }
+}
+
+/// The flash driver. Offsets are from the start of flash; any byte can be
+/// written (bits 1 -> 0 only), erase is per 4 KB sector.
+pub struct Flash<'d> {
+    _p: PhantomData<&'d mut ()>,
+}
+
+impl<'d> Flash<'d> {
+    /// Takes the flash. Block protection is cleared on first erase/write.
+    pub fn new(_flash: Peri<'d, peripherals::FLASH>) -> Self {
+        Self { _p: PhantomData }
+    }
+}
+
+impl ErrorType for Flash<'_> {
+    type Error = Error;
+}
+
+impl ReadNorFlash for Flash<'_> {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Error> {
+        check_read(self, offset, bytes.len()).map_err(Error::Request)?;
+        read(offset, bytes);
+        Ok(())
+    }
+
+    fn capacity(&self) -> usize {
+        SIZE as usize
+    }
+}
+
+impl NorFlash for Flash<'_> {
+    const WRITE_SIZE: usize = 1;
+    const ERASE_SIZE: usize = SECTOR as usize;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Error> {
+        check_erase(self, from, to).map_err(Error::Request)?;
+        for s in (from..to).step_by(SECTOR as usize) {
+            erase_sector(s)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Error> {
+        check_write(self, offset, bytes.len()).map_err(Error::Request)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        program(offset, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_reads_wrap_but_nor_traits_reject_out_of_range_requests() {
+        assert_eq!(xip_address(SIZE - 1), XIP_BASE + SIZE - 1);
+        assert_eq!(xip_address(SIZE), XIP_BASE);
+        assert_eq!(xip_address(u32::MAX), XIP_BASE + SIZE - 1);
+        let flash = Flash { _p: PhantomData };
+        assert_eq!(check_read(&flash, SIZE - 1, 2), Err(NorFlashErrorKind::OutOfBounds));
+        assert_eq!(check_write(&flash, u32::MAX, 1), Err(NorFlashErrorKind::OutOfBounds));
+        assert_eq!(check_erase(&flash, SIZE - 1, SIZE), Err(NorFlashErrorKind::NotAligned));
+        assert_eq!(check_erase(&flash, SIZE - SECTOR, SIZE), Ok(()));
+    }
+}
