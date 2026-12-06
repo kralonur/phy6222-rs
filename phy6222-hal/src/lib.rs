@@ -38,6 +38,7 @@ pub mod sys;
 #[cfg(feature = "time-driver")]
 mod time_driver;
 pub mod timer;
+pub mod uart;
 
 pub use cortex_m_rt_macros::entry;
 pub use embassy_hal_internal::{Peri, PeripheralType};
@@ -79,6 +80,8 @@ gpio::impl_pins! {
     P26 => 17, P27 => 18, P31 => 19, P32 => 20, P33 => 21, P34 => 22,
 }
 
+uart::impl_instance!(UART0, UART0, set_uart0, UART0_TX, UART0_RX);
+uart::impl_instance!(UART1, UART1, set_uart1, UART1_TX, UART1_RX);
 
 /// Binds interrupts to handlers: defines the handler symbols and a unit
 /// struct proving the bindings to drivers.
