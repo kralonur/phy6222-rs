@@ -1,0 +1,47 @@
+[package]
+name = "phy6222-hal"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Embassy HAL for the Phyplus PHY6222/PHY6252 (Cortex-M0, BLE/802.15.4)"
+keywords = ["no-std", "embedded", "embassy", "phy6222", "hal"]
+
+[lib]
+# Run host tests from the repo root with --manifest-path phy6222-hal/Cargo.toml --lib.
+bench = false
+
+[features]
+default = ["time-driver"]
+## Embassy time driver: RTC (32.768 kHz) as the clock, TIMER5 as the alarm.
+time-driver = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
+
+[dependencies]
+phy6222-pac = { path = "../phy6222-pac", features = ["rt"] }
+embassy-hal-internal = { version = "0.5", features = ["cortex-m", "prio-bits-2"] }
+embassy-sync = "0.9"
+embassy-time = "0.5"
+embassy-time-driver = { version = "0.2", features = ["tick-hz-32_768"], optional = true }
+embassy-time-queue-utils = { version = "0.3", optional = true }
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt-macros = "0.7"
+critical-section = "1.2"
+embedded-hal = "1.0"
+embedded-hal-async = "1.0"
+embedded-io = "0.7"
+embedded-io-async = "0.7"
+embedded-storage = "0.3"
+rand_core = "0.9"
+
+[lints.rust]
+# cfgs referenced by embassy-hal-internal macros; this HAL is its own runtime.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("rt", "defmt"))'] }
+
+[target.'cfg(target_arch = "arm")'.dev-dependencies]
+embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
+static_cell = "2"
+portable-atomic = { version = "1", features = ["critical-section"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+debug = true

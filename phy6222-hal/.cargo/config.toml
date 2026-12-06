@@ -1,0 +1,6 @@
+# Examples: cargo +nightly build --release --example blinky
+[build]
+target = "thumbv6m-none-eabi"
+
+[unstable]
+build-std = ["core"]
