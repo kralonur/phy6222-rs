@@ -30,6 +30,7 @@
 pub use phy6222_pac as pac;
 
 pub mod flash;
+pub mod gpio;
 mod rom;
 pub mod rtc;
 pub mod sys;
@@ -71,6 +72,11 @@ embassy_hal_internal::peripherals! {
     P23, P24, P25, P26, P27, P31, P32, P33, P34,
 }
 
+gpio::impl_pins! {
+    P0 => 0, P1 => 1, P2 => 2, P3 => 3, P7 => 4, P9 => 5, P10 => 6, P11 => 7, P14 => 8,
+    P15 => 9, P16 => 10, P17 => 11, P18 => 12, P20 => 13, P23 => 14, P24 => 15, P25 => 16,
+    P26 => 17, P27 => 18, P31 => 19, P32 => 20, P33 => 21, P34 => 22,
+}
 
 
 /// Binds interrupts to handlers: defines the handler symbols and a unit
@@ -152,6 +158,7 @@ pub fn init(config: config::Config) -> Peripherals {
     let p = Peripherals::take();
     sys::init();
     rtc::init();
+    gpio::init();
     #[cfg(feature = "time-driver")]
     time_driver::init(config.time_interrupt_priority);
     #[cfg(not(feature = "time-driver"))]
