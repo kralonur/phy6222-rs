@@ -104,6 +104,7 @@ pub(crate) fn init() {
     init_jump_table();
     init_global_config();
 
+    crate::radio::set_phy_defaults();
     xtal16m_cap(0x09);
     xtal16m_current(0x01);
     pac::AON.pmctl0().modify(|w| {
