@@ -1,0 +1,60 @@
+block/iomux::Iomux:
+  description: Pin function multiplexing. Pin bits use the dense pin index (P0..P3, P7, P9, ...).
+  items:
+    - { name: analog_io_en, byte_offset: 0x00, description: Analog function of P11..P25 (bit 0 = P11). }
+    - { name: spi_debug_en, byte_offset: 0x04 }
+    - { name: debug_mux_en, byte_offset: 0x08 }
+    - { name: full_mux0_en, byte_offset: 0x0c, description: Pin driven by its `gpio_sel` function instead of GPIO. }
+    - { name: full_mux1_en, byte_offset: 0x10 }
+    - { name: gpio_pad_en, byte_offset: 0x14 }
+    - { name: gpio_sel, byte_offset: 0x18, array: { len: 9, stride: 4 }, fieldset: iomux::regs::GpioSel, description: Function of pins 4n..4n+3. }
+    - { name: pad_pe0, byte_offset: 0x3c }
+    - { name: pad_pe1, byte_offset: 0x40 }
+    - { name: pad_ps0, byte_offset: 0x44 }
+    - { name: pad_ps1, byte_offset: 0x48 }
+    - { name: keyscan_in_en, byte_offset: 0x4c }
+    - { name: keyscan_out_en, byte_offset: 0x50 }
+fieldset/iomux::regs::GpioSel:
+  fields:
+    - { name: sel, bit_offset: 0, bit_size: 6, array: { len: 4, stride: 8 }, enum: iomux::vals::Fmux }
+enum/iomux::vals::Fmux:
+  bit_size: 6
+  variants:
+    - { name: I2C0_SCL, value: 0 }
+    - { name: I2C0_SDA, value: 1 }
+    - { name: I2C1_SCL, value: 2 }
+    - { name: I2C1_SDA, value: 3 }
+    - { name: UART0_TX, value: 4 }
+    - { name: UART0_RX, value: 5 }
+    - { name: RF_RX_EN, value: 6 }
+    - { name: RF_TX_EN, value: 7 }
+    - { name: UART1_TX, value: 8 }
+    - { name: UART1_RX, value: 9 }
+    - { name: PWM0, value: 10 }
+    - { name: PWM1, value: 11 }
+    - { name: PWM2, value: 12 }
+    - { name: PWM3, value: 13 }
+    - { name: PWM4, value: 14 }
+    - { name: PWM5, value: 15 }
+    - { name: SPI0_SCK, value: 16 }
+    - { name: SPI0_SSN, value: 17 }
+    - { name: SPI0_TX, value: 18 }
+    - { name: SPI0_RX, value: 19 }
+    - { name: SPI1_SCK, value: 20 }
+    - { name: SPI1_SSN, value: 21 }
+    - { name: SPI1_TX, value: 22 }
+    - { name: SPI1_RX, value: 23 }
+    - { name: CHAX, value: 24 }
+    - { name: CHBX, value: 25 }
+    - { name: CHIX, value: 26 }
+    - { name: CHAY, value: 27 }
+    - { name: CHBY, value: 28 }
+    - { name: CHIY, value: 29 }
+    - { name: CHAZ, value: 30 }
+    - { name: CHBZ, value: 31 }
+    - { name: CHIZ, value: 32 }
+    - { name: CLK1P28M, value: 33 }
+    - { name: ADCC, value: 34 }
+    - { name: ANT_SEL_0, value: 35 }
+    - { name: ANT_SEL_1, value: 36 }
+    - { name: ANT_SEL_2, value: 37 }

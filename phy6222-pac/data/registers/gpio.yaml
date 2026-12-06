@@ -1,0 +1,20 @@
+block/gpio::Gpio:
+  description: DesignWare APB GPIO, port A. Bit n is dense pin index n.
+  items:
+    - { name: swporta_dr, byte_offset: 0x00, description: Output data. }
+    - { name: swporta_ddr, byte_offset: 0x04, description: "Direction, 1 = output." }
+    - { name: swporta_ctl, byte_offset: 0x08 }
+    - { name: inten, byte_offset: 0x30 }
+    - { name: intmask, byte_offset: 0x34 }
+    - { name: inttype_level, byte_offset: 0x38 }
+    - { name: int_polarity, byte_offset: 0x3c }
+    - { name: int_status, byte_offset: 0x40, access: Read }
+    - { name: raw_intstatus, byte_offset: 0x44, access: Read }
+    - { name: debounce, byte_offset: 0x48 }
+    - { name: porta_eoi, byte_offset: 0x4c, access: Write }
+    - { name: ext_porta, byte_offset: 0x50, access: Read, description: Input levels. }
+    - { name: ls_sync, byte_offset: 0x60 }
+    - { name: id_code, byte_offset: 0x64, access: Read }
+    - { name: ver_id_code, byte_offset: 0x6c, access: Read }
+    - { name: config_reg2, byte_offset: 0x70, access: Read }
+    - { name: config_reg1, byte_offset: 0x74, access: Read }

@@ -1,0 +1,44 @@
+block/aon::Aon:
+  description: Always-on domain - power management, 32 kHz clocks, RTC, pad pulls, retention registers.
+  items:
+    - { name: pwroff, byte_offset: 0x00, access: Write, description: "0x5a5a_a5a5 enters system off." }
+    - { name: pwrslp, byte_offset: 0x04, access: Write, description: "0xa5a5_5a5a enters system sleep." }
+    - { name: ioctl, byte_offset: 0x08, array: { len: 3, stride: 4 }, description: "Pad pulls, 2 bits per pin (see `Pull`)." }
+    - { name: pmctl0, byte_offset: 0x14, fieldset: aon::regs::Pmctl0 }
+    - { name: pmctl1, byte_offset: 0x18 }
+    - { name: pmctl2_0, byte_offset: 0x1c, fieldset: aon::regs::Pmctl20 }
+    - { name: pmctl2_1, byte_offset: 0x20 }
+    - { name: rtcctl, byte_offset: 0x24 }
+    - { name: rtccnt, byte_offset: 0x28, access: Read, description: "RTC counter (24 bits, 32.768 kHz)." }
+    - { name: rtccc, byte_offset: 0x2c, array: { len: 3, stride: 4 }, description: RTC compare values. }
+    - { name: rtcflag, byte_offset: 0x38 }
+    - { name: clksel, byte_offset: 0x3c }
+    - { name: clkhf_ctl0, byte_offset: 0x40 }
+    - { name: clkhf_ctl1, byte_offset: 0x44 }
+    - { name: ana_ctl, byte_offset: 0x48 }
+    - { name: efuse_cfg, byte_offset: 0x54 }
+    - { name: cal_rw, byte_offset: 0x5c }
+    - { name: cal_ro, byte_offset: 0x60, access: Read, array: { len: 3, stride: 4 } }
+    - { name: adc_ctl, byte_offset: 0x6c, array: { len: 5, stride: 4 }, description: "ADC analog control (PCRM ADC_CTL0..4)." }
+    - { name: wakeup_mask, byte_offset: 0xa0, array: { len: 2, stride: 4 }, description: "Pin wakeup masks (P0..P31, P32..P34)." }
+    - { name: sleep_flag, byte_offset: 0xa8 }
+    - { name: idle_reg, byte_offset: 0xac }
+    - { name: gpio_wakeup_src, byte_offset: 0xb0, array: { len: 2, stride: 4 } }
+    - { name: pclk_clk_gate, byte_offset: 0xb8 }
+    - { name: xtal_16m_ctrl, byte_offset: 0xbc, fieldset: aon::regs::Xtal16mCtrl }
+    - { name: sleep_r, byte_offset: 0xc0, array: { len: 4, stride: 4 }, description: "Retained across sleep and warm reset." }
+    - { name: efuse_prog, byte_offset: 0x140, array: { len: 2, stride: 4 } }
+fieldset/aon::regs::Pmctl0:
+  fields:
+    - { name: dcdc_config, bit_offset: 15, bit_size: 4 }
+    - { name: dig_ldo_current, bit_offset: 21, bit_size: 2 }
+    - { name: dcdc_ref_clk, bit_offset: 25, bit_size: 1 }
+    - { name: clk32k_cfg, bit_offset: 27, bit_size: 5, description: "32 kHz source setup (0x05 RC, 0x16 crystal)." }
+fieldset/aon::regs::Pmctl20:
+  fields:
+    - { name: sw_clk32k, bit_offset: 6, bit_size: 1, description: Software control of the 32 kHz clock. }
+    - { name: rc32k_trim, bit_offset: 7, bit_size: 10 }
+fieldset/aon::regs::Xtal16mCtrl:
+  fields:
+    - { name: cap, bit_offset: 0, bit_size: 5, description: Load capacitance trim. }
+    - { name: current, bit_offset: 5, bit_size: 2, description: Drive current. }

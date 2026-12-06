@@ -1,0 +1,21 @@
+block/pwm::Pwm:
+  description: Six PWM channels, 16-bit counters on the 16 MHz clock.
+  items:
+    - { name: pwmen, byte_offset: 0x00, description: "Global enable: bits 0 and 4." }
+    - { name: ch, byte_offset: 0x04, array: { len: 6, stride: 12 }, block: pwm::Channel }
+block/pwm::Channel:
+  items:
+    - { name: ctrl0, byte_offset: 0x00, fieldset: pwm::regs::Ctrl0 }
+    - { name: ctrl1, byte_offset: 0x04, fieldset: pwm::regs::Ctrl1 }
+fieldset/pwm::regs::Ctrl0:
+  fields:
+    - { name: en, bit_offset: 0, bit_size: 1 }
+    - { name: pol, bit_offset: 4, bit_size: 1 }
+    - { name: updown, bit_offset: 8, bit_size: 1, description: "0 = count up, 1 = up and down." }
+    - { name: div, bit_offset: 12, bit_size: 3, description: "Prescaler 2^div." }
+    - { name: load, bit_offset: 16, bit_size: 1, description: Load CTRL1 at the end of the period. }
+    - { name: instant_load, bit_offset: 31, bit_size: 1 }
+fieldset/pwm::regs::Ctrl1:
+  fields:
+    - { name: top, bit_offset: 0, bit_size: 16 }
+    - { name: cmp, bit_offset: 16, bit_size: 16 }

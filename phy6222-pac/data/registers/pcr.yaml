@@ -1,0 +1,82 @@
+block/pcr::Pcr:
+  description: Clock gating and resets (PCR).
+  items:
+    - { name: sw_reset0, byte_offset: 0x00, fieldset: pcr::regs::Reset0, description: "APB peripheral resets; a bit low holds the module in reset." }
+    - { name: sw_reset1, byte_offset: 0x04, description: "Writing 0 resets the whole SoC." }
+    - { name: sw_clk, byte_offset: 0x08, fieldset: pcr::regs::Clk, description: APB peripheral clock gates. }
+    - { name: sw_reset2, byte_offset: 0x0c, fieldset: pcr::regs::Reset2, description: Core-side module resets. }
+    - { name: sw_reset3, byte_offset: 0x10, fieldset: pcr::regs::Reset3 }
+    - { name: sw_clk1, byte_offset: 0x14, fieldset: pcr::regs::Clk1, description: Core-side module clock gates. }
+    - { name: apb_clk, byte_offset: 0x18 }
+    - { name: apb_clk_update, byte_offset: 0x1c }
+    - { name: cache_clock_gate, byte_offset: 0x20 }
+    - { name: cache_rst, byte_offset: 0x24 }
+    - { name: cache_bypass, byte_offset: 0x28, fieldset: pcr::regs::CacheBypass }
+fieldset/pcr::regs::Clk:
+  fields:
+    - { name: dma, bit_offset: 3, bit_size: 1 }
+    - { name: aes, bit_offset: 4, bit_size: 1 }
+    - { name: iomux, bit_offset: 7, bit_size: 1 }
+    - { name: uart0, bit_offset: 8, bit_size: 1 }
+    - { name: i2c0, bit_offset: 9, bit_size: 1 }
+    - { name: i2c1, bit_offset: 10, bit_size: 1 }
+    - { name: spi0, bit_offset: 11, bit_size: 1 }
+    - { name: spi1, bit_offset: 12, bit_size: 1 }
+    - { name: gpio, bit_offset: 13, bit_size: 1 }
+    - { name: qdec, bit_offset: 15, bit_size: 1 }
+    - { name: adcc, bit_offset: 17, bit_size: 1 }
+    - { name: pwm, bit_offset: 18, bit_size: 1 }
+    - { name: spif, bit_offset: 19, bit_size: 1 }
+    - { name: voc, bit_offset: 20, bit_size: 1 }
+    - { name: timer5, bit_offset: 21, bit_size: 1 }
+    - { name: timer6, bit_offset: 22, bit_size: 1 }
+    - { name: uart1, bit_offset: 25, bit_size: 1 }
+fieldset/pcr::regs::Reset0:
+  fields:
+    - { name: dma, bit_offset: 3, bit_size: 1 }
+    - { name: aes, bit_offset: 4, bit_size: 1 }
+    - { name: timer5_6, bit_offset: 5, bit_size: 1, description: TIMER5 and TIMER6 share one reset. }
+    - { name: iomux, bit_offset: 7, bit_size: 1 }
+    - { name: uart0, bit_offset: 8, bit_size: 1 }
+    - { name: i2c0, bit_offset: 9, bit_size: 1 }
+    - { name: i2c1, bit_offset: 10, bit_size: 1 }
+    - { name: spi0, bit_offset: 11, bit_size: 1 }
+    - { name: spi1, bit_offset: 12, bit_size: 1 }
+    - { name: gpio, bit_offset: 13, bit_size: 1 }
+    - { name: qdec, bit_offset: 15, bit_size: 1 }
+    - { name: adcc, bit_offset: 17, bit_size: 1 }
+    - { name: pwm, bit_offset: 18, bit_size: 1 }
+    - { name: spif, bit_offset: 19, bit_size: 1 }
+    - { name: voc, bit_offset: 20, bit_size: 1 }
+    - { name: uart1, bit_offset: 25, bit_size: 1 }
+fieldset/pcr::regs::Clk1:
+  fields:
+    - { name: bb, bit_offset: 3, bit_size: 1, description: Baseband. }
+    - { name: timer, bit_offset: 4, bit_size: 1 }
+    - { name: wdt, bit_offset: 5, bit_size: 1 }
+    - { name: com, bit_offset: 6, bit_size: 1 }
+    - { name: kscan, bit_offset: 7, bit_size: 1 }
+    - { name: bbreg, bit_offset: 9, bit_size: 1, description: Baseband registers. }
+    - { name: timer1, bit_offset: 21, bit_size: 1 }
+    - { name: timer2, bit_offset: 22, bit_size: 1 }
+    - { name: timer3, bit_offset: 23, bit_size: 1 }
+    - { name: timer4, bit_offset: 24, bit_size: 1 }
+fieldset/pcr::regs::Reset2:
+  fields:
+    - { name: bb, bit_offset: 3, bit_size: 1 }
+    - { name: timer1_4, bit_offset: 4, bit_size: 1, description: TIMER1..TIMER4 share one reset. }
+    - { name: wdt, bit_offset: 5, bit_size: 1 }
+    - { name: com, bit_offset: 6, bit_size: 1 }
+    - { name: kscan, bit_offset: 7, bit_size: 1 }
+    - { name: bbreg, bit_offset: 9, bit_size: 1 }
+    - { name: bbll, bit_offset: 10, bit_size: 1, description: Baseband link layer. }
+    - { name: bbtx, bit_offset: 11, bit_size: 1 }
+    - { name: bbrx, bit_offset: 12, bit_size: 1 }
+    - { name: bbmix, bit_offset: 13, bit_size: 1 }
+fieldset/pcr::regs::Reset3:
+  fields:
+    - { name: sys_reset, bit_offset: 0, bit_size: 1, description: M0 system reset pulse. }
+    - { name: cpu_reset, bit_offset: 1, bit_size: 1, description: M0 CPU reset pulse. }
+fieldset/pcr::regs::CacheBypass:
+  fields:
+    - { name: bypass, bit_offset: 0, bit_size: 1, description: Bypass the XIP cache. }

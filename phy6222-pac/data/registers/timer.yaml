@@ -1,0 +1,25 @@
+block/timer::Timer:
+  description: DesignWare APB timer channel (32-bit down counter, 4 MHz).
+  items:
+    - { name: load_count, byte_offset: 0x00 }
+    - { name: current_count, byte_offset: 0x04, access: Read }
+    - { name: control, byte_offset: 0x08, fieldset: timer::regs::Control }
+    - { name: eoi, byte_offset: 0x0c, access: Read, description: Reading clears the interrupt. }
+    - { name: int_status, byte_offset: 0x10, access: Read }
+# PHY6222 SDK mcu_phy_bumbee.h, AP_TIM_SYS_TypeDef.
+block/timer::Timers:
+  items:
+    - { name: int_status, byte_offset: 0x00, access: Read }
+    - { name: eoi, byte_offset: 0x04, access: Read, description: Reading clears the timer interrupts. }
+    - { name: unmasked_int_status, byte_offset: 0x08, access: Read }
+    - { name: version, byte_offset: 0x0c, access: Read }
+fieldset/timer::regs::Control:
+  fields:
+    - { name: enable, bit_offset: 0, bit_size: 1 }
+    - { name: mode, bit_offset: 1, bit_size: 1, enum: timer::vals::Mode }
+    - { name: int_mask, bit_offset: 2, bit_size: 1 }
+enum/timer::vals::Mode:
+  bit_size: 1
+  variants:
+    - { name: FreeRunning, value: 0, description: Counts down from 0xFFFF_FFFF after expiry. }
+    - { name: UserDefined, value: 1, description: Reloads `load_count` after expiry. }

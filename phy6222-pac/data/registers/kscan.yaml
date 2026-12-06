@@ -1,0 +1,30 @@
+# PHY6222 SDK mcu_phy_bumbee.h (AP_KSCAN_TypeDef) and kscan.{c,h}.
+# Offsets below are relative to AP_KSCAN_BASE, which already includes 0xc0.
+# Row/column fields cover the pins exposed by the SDK driver.
+block/kscan::Kscan:
+  items:
+    - { name: ctrl0, byte_offset: 0x00, fieldset: kscan::regs::Ctrl0 }
+    - { name: ctrl1, byte_offset: 0x04 }
+    - { name: mk_in_en, byte_offset: 0x08, fieldset: kscan::regs::MkInEn }
+    - { name: mkc, byte_offset: 0x0c, access: Read, array: { len: 6, stride: 4 }, fieldset: kscan::regs::Mkc }
+fieldset/kscan::regs::Ctrl0:
+  fields:
+    - { name: enable, bit_offset: 0, bit_size: 1 }
+    - { name: interrupt_enable, bit_offset: 1, bit_size: 1 }
+    - { name: column_enable, bit_offset: 2, bit_size: 1, array: { len: 12, stride: 1 } }
+    - { name: ignore_multiple_keys, bit_offset: 20, bit_size: 1 }
+    - { name: sense, bit_offset: 23, bit_size: 1, enum: kscan::vals::Sense }
+    - { name: interval, bit_offset: 24, bit_size: 8 }
+fieldset/kscan::regs::MkInEn:
+  fields:
+    - { name: row_enable, bit_offset: 0, bit_size: 1, array: { len: 11, stride: 1 } }
+fieldset/kscan::regs::Mkc:
+  description: Scan result for two successive columns.
+  fields:
+    - { name: first_column, bit_offset: 0, bit_size: 16 }
+    - { name: second_column, bit_offset: 16, bit_size: 16 }
+enum/kscan::vals::Sense:
+  bit_size: 1
+  variants:
+    - { name: High, value: 0 }
+    - { name: Low, value: 1 }

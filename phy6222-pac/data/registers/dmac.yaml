@@ -1,0 +1,42 @@
+# PHY6222 SDK mcu_phy_bumbee.h (AP_DMA_*), dma.h (DMA_CH_t), and dma.c.
+# Four channels are named by the SDK. The first 0x2c0 bytes reserve eight
+# channel slots, but the remaining slots are not exposed as channels here.
+# Expose the control and interrupt words, not unverified upper words or
+# the component-parameter layout (its struct and offset comments disagree).
+block/dmac::Dmac:
+  description: Direct memory access controller.
+  items:
+    - { name: ch, byte_offset: 0x000, array: { len: 4, stride: 0x58 }, block: dmac::Channel }
+    - { name: raw_tfr, byte_offset: 0x2c0, access: Read }
+    - { name: raw_block, byte_offset: 0x2c8, access: Read }
+    - { name: raw_src_tran, byte_offset: 0x2d0, access: Read }
+    - { name: raw_dst_tran, byte_offset: 0x2d8, access: Read }
+    - { name: raw_err, byte_offset: 0x2e0, access: Read }
+    - { name: status_tfr, byte_offset: 0x2e8, access: Read }
+    - { name: status_block, byte_offset: 0x2f0, access: Read }
+    - { name: status_src_tran, byte_offset: 0x2f8, access: Read }
+    - { name: status_dst_tran, byte_offset: 0x300, access: Read }
+    - { name: status_err, byte_offset: 0x308, access: Read }
+    - { name: mask_tfr, byte_offset: 0x310, description: "Interrupt mask (1 unmasks). Write bit 8+n to update channel n." }
+    - { name: mask_block, byte_offset: 0x318 }
+    - { name: mask_src_tran, byte_offset: 0x320 }
+    - { name: mask_dst_tran, byte_offset: 0x328 }
+    - { name: mask_err, byte_offset: 0x330, description: "Interrupt mask (1 unmasks). Write bit 8+n to update channel n." }
+    - { name: clear_tfr, byte_offset: 0x338, access: Write, description: Write one to clear the corresponding channel interrupt. }
+    - { name: clear_block, byte_offset: 0x340, access: Write }
+    - { name: clear_src_tran, byte_offset: 0x348, access: Write }
+    - { name: clear_dst_tran, byte_offset: 0x350, access: Write }
+    - { name: clear_err, byte_offset: 0x358, access: Write, description: Write one to clear the corresponding channel interrupt. }
+    - { name: status_int, byte_offset: 0x360, access: Read }
+    - { name: cfg, byte_offset: 0x398, description: Controller enable at bit 0. }
+    - { name: ch_en, byte_offset: 0x3a0, description: "Channel enable. Write bit 8+n to update channel n." }
+    - { name: id, byte_offset: 0x3a8, access: Read }
+block/dmac::Channel:
+  items:
+    - { name: sar, byte_offset: 0x00, description: Source address. }
+    - { name: dar, byte_offset: 0x08, description: Destination address. }
+    - { name: llp, byte_offset: 0x10, description: Linked-list pointer. }
+    - { name: ctl, byte_offset: 0x18, description: Channel control (low word). }
+    - { name: ctl_h, byte_offset: 0x1c, description: Channel control (high word); transfer count starts at bit 0. }
+    - { name: cfg, byte_offset: 0x40, description: Channel configuration (low word). }
+    - { name: cfg_h, byte_offset: 0x44, description: Channel configuration (high word). }

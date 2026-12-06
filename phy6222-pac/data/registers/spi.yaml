@@ -1,0 +1,46 @@
+block/spi::Spi:
+  description: DesignWare APB SSI (8-entry FIFOs).
+  items:
+    - { name: cr0, byte_offset: 0x00, fieldset: spi::regs::Cr0 }
+    - { name: cr1, byte_offset: 0x04 }
+    - { name: ssienr, byte_offset: 0x08, description: "1 = enabled; configure while 0." }
+    - { name: ser, byte_offset: 0x10, description: Slave select enable. }
+    - { name: baudr, byte_offset: 0x14, description: "SCK = pclk / BAUDR (even, >= 2)." }
+    - { name: txftlr, byte_offset: 0x18 }
+    - { name: rxftlr, byte_offset: 0x1c }
+    - { name: txflr, byte_offset: 0x20, access: Read }
+    - { name: rxflr, byte_offset: 0x24, access: Read }
+    - { name: sr, byte_offset: 0x28, access: Read, fieldset: spi::regs::Sr }
+    - { name: imr, byte_offset: 0x2c }
+    - { name: isr, byte_offset: 0x30, access: Read }
+    - { name: risr, byte_offset: 0x34, access: Read }
+    - { name: txoicr, byte_offset: 0x38, access: Read, description: Reading clears the TX overflow interrupt. }
+    - { name: rxoicr, byte_offset: 0x3c, access: Read, description: Reading clears the RX overflow interrupt. }
+    - { name: rxuicr, byte_offset: 0x40, access: Read, description: Reading clears the RX underflow interrupt. }
+    - { name: msticr, byte_offset: 0x44, access: Read, description: Reading clears the multi-master interrupt. }
+    - { name: icr, byte_offset: 0x48, access: Read, description: Reading clears the error interrupts. }
+    - { name: dmacr, byte_offset: 0x4c }
+    - { name: dmatdlr, byte_offset: 0x50, description: DMA transmit data level. }
+    - { name: dmardlr, byte_offset: 0x54, description: DMA receive data level. }
+    - { name: dr, byte_offset: 0x60 }
+fieldset/spi::regs::Cr0:
+  fields:
+    - { name: dfs, bit_offset: 0, bit_size: 4, description: Frame size minus one. }
+    - { name: scph, bit_offset: 6, bit_size: 1 }
+    - { name: scpol, bit_offset: 7, bit_size: 1 }
+    - { name: tmod, bit_offset: 8, bit_size: 2, enum: spi::vals::Tmod }
+    - { name: slv_oe, bit_offset: 10, bit_size: 1 }
+enum/spi::vals::Tmod:
+  bit_size: 2
+  variants:
+    - { name: TX_RX, value: 0 }
+    - { name: TX, value: 1 }
+    - { name: RX, value: 2 }
+    - { name: EEPROM, value: 3 }
+fieldset/spi::regs::Sr:
+  fields:
+    - { name: busy, bit_offset: 0, bit_size: 1 }
+    - { name: tfnf, bit_offset: 1, bit_size: 1 }
+    - { name: tfe, bit_offset: 2, bit_size: 1 }
+    - { name: rfne, bit_offset: 3, bit_size: 1 }
+    - { name: rff, bit_offset: 4, bit_size: 1 }

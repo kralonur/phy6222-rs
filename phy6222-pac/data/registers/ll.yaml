@@ -1,0 +1,57 @@
+# Link-layer packet engine (`ll_hw_drv.c`).
+block/ll::Ll:
+  description: Link-layer packet engine of the baseband.
+  items:
+    - { name: trigger, byte_offset: 0x00, access: Write, description: Write 1 to start the configured mode. }
+    - { name: mode, byte_offset: 0x04, fieldset: ll::regs::Mode }
+    - { name: int_mask, byte_offset: 0x0c, fieldset: ll::regs::Irq }
+    - { name: int_status, byte_offset: 0x10, access: Read, fieldset: ll::regs::Irq }
+    - { name: int_clear, byte_offset: 0x14, access: Write, fieldset: ll::regs::Irq }
+    - { name: tx_rx_interval, byte_offset: 0x18 }
+    - { name: rx_tx_interval, byte_offset: 0x1c }
+    - { name: tx_rx_release, byte_offset: 0x20 }
+    - { name: rx_timeout_1st, byte_offset: 0x24, description: "First RX window, us." }
+    - { name: rx_timeout, byte_offset: 0x28, description: "Following RX windows, us." }
+    - { name: empty_head, byte_offset: 0x2c }
+    - { name: rx_pkt_stats, byte_offset: 0x30, access: Read }
+    - { name: bypass, byte_offset: 0x38 }
+    - { name: md_sn_nesn, byte_offset: 0x3c }
+    - { name: tfifo_info, byte_offset: 0x50, access: Read }
+    - { name: rfifo_info, byte_offset: 0x54, access: Read }
+    - { name: fifo_reset, byte_offset: 0x58, access: Write, fieldset: ll::regs::FifoReset }
+    - { name: rd_cnt_last, byte_offset: 0x5c }
+    - { name: loop_timeout, byte_offset: 0x60 }
+    - { name: loop_nack_num, byte_offset: 0x64 }
+    - { name: ign_rfifo, byte_offset: 0x68 }
+    - { name: fifo_space, byte_offset: 0x74 }
+fieldset/ll::regs::Mode:
+  fields:
+    - { name: mode, bit_offset: 0, bit_size: 8, enum: ll::vals::Mode }
+    - { name: tx_num, bit_offset: 8, bit_size: 8 }
+    - { name: rx_num, bit_offset: 16, bit_size: 8 }
+enum/ll::vals::Mode:
+  bit_size: 8
+  variants:
+    - { name: STX, value: 0x00, description: Single TX. }
+    - { name: SRX, value: 0x01, description: Single RX. }
+    - { name: TRX, value: 0x02, description: TX then RX. }
+    - { name: RTX, value: 0x03, description: RX then TX. }
+    - { name: TRLP, value: 0x04, description: TX/RX loop. }
+    - { name: RTLP, value: 0x05, description: RX/TX loop. }
+fieldset/ll::regs::Irq:
+  fields:
+    - { name: md, bit_offset: 0, bit_size: 1, description: Mode done. }
+    - { name: cerr, bit_offset: 1, bit_size: 1, description: CRC error. }
+    - { name: rto, bit_offset: 2, bit_size: 1, description: RX timeout. }
+    - { name: rfull, bit_offset: 3, bit_size: 1 }
+    - { name: rhalf, bit_offset: 4, bit_size: 1 }
+    - { name: td, bit_offset: 8, bit_size: 1, description: TX done. }
+    - { name: rd, bit_offset: 9, bit_size: 1, description: RX done. }
+    - { name: cok, bit_offset: 10, bit_size: 1, description: CRC ok. }
+    - { name: cerr2, bit_offset: 11, bit_size: 1 }
+    - { name: lto, bit_offset: 12, bit_size: 1, description: Loop timeout. }
+    - { name: nack, bit_offset: 13, bit_size: 1 }
+fieldset/ll::regs::FifoReset:
+  fields:
+    - { name: tfifo, bit_offset: 0, bit_size: 1 }
+    - { name: rfifo, bit_offset: 8, bit_size: 1 }

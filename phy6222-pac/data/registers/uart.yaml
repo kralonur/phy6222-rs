@@ -1,0 +1,90 @@
+block/uart::Uart:
+  description: DesignWare APB UART (16550-compatible, 16-byte FIFOs).
+  items:
+    - { name: rbr, byte_offset: 0x00, access: Read, description: "Receive buffer (LCR.DLAB = 0)." }
+    - { name: thr, byte_offset: 0x00, access: Write, description: "Transmit holding (LCR.DLAB = 0)." }
+    - { name: dll, byte_offset: 0x00, description: "Divisor latch low (LCR.DLAB = 1)." }
+    - { name: ier, byte_offset: 0x04, fieldset: uart::regs::Ier, description: "Interrupt enable (LCR.DLAB = 0)." }
+    - { name: dlh, byte_offset: 0x04, description: "Divisor latch high (LCR.DLAB = 1)." }
+    - { name: iir, byte_offset: 0x08, access: Read, fieldset: uart::regs::Iir }
+    - { name: fcr, byte_offset: 0x08, access: Write, fieldset: uart::regs::Fcr }
+    - { name: lcr, byte_offset: 0x0c, fieldset: uart::regs::Lcr }
+    - { name: mcr, byte_offset: 0x10 }
+    - { name: lsr, byte_offset: 0x14, access: Read, fieldset: uart::regs::Lsr }
+    - { name: msr, byte_offset: 0x18, access: Read }
+    - { name: scr, byte_offset: 0x1c }
+    - { name: usr, byte_offset: 0x7c, access: Read, fieldset: uart::regs::Usr }
+    - { name: tfl, byte_offset: 0x80, access: Read, description: TX FIFO level. }
+    - { name: rfl, byte_offset: 0x84, access: Read, description: RX FIFO level. }
+    - { name: srr, byte_offset: 0x88, access: Write }
+    - { name: htx, byte_offset: 0xa4 }
+    - { name: cpr, byte_offset: 0xf4, access: Read }
+    - { name: ucv, byte_offset: 0xf8, access: Read }
+    - { name: ctr, byte_offset: 0xfc, access: Read }
+fieldset/uart::regs::Ier:
+  fields:
+    - { name: erbfi, bit_offset: 0, bit_size: 1, description: Received data available. }
+    - { name: etbei, bit_offset: 1, bit_size: 1, description: Transmit holding empty. }
+    - { name: elsi, bit_offset: 2, bit_size: 1, description: Receiver line status. }
+    - { name: edssi, bit_offset: 3, bit_size: 1, description: Modem status. }
+    - { name: ptime, bit_offset: 7, bit_size: 1, description: Programmable THRE mode. }
+fieldset/uart::regs::Iir:
+  fields:
+    - { name: iid, bit_offset: 0, bit_size: 4, enum: uart::vals::Iid }
+    - { name: fifose, bit_offset: 6, bit_size: 2 }
+enum/uart::vals::Iid:
+  bit_size: 4
+  variants:
+    - { name: MODEM_STATUS, value: 0 }
+    - { name: NO_INTERRUPT, value: 1 }
+    - { name: THR_EMPTY, value: 2 }
+    - { name: RECEIVED_DATA, value: 4 }
+    - { name: LINE_STATUS, value: 6 }
+    - { name: BUSY_DETECT, value: 7 }
+    - { name: CHARACTER_TIMEOUT, value: 12 }
+fieldset/uart::regs::Fcr:
+  fields:
+    - { name: fifoe, bit_offset: 0, bit_size: 1, description: FIFO enable. }
+    - { name: rfifor, bit_offset: 1, bit_size: 1, description: RX FIFO reset. }
+    - { name: xfifor, bit_offset: 2, bit_size: 1, description: TX FIFO reset. }
+    - { name: tet, bit_offset: 4, bit_size: 2, description: TX empty trigger. }
+    - { name: rt, bit_offset: 6, bit_size: 2, enum: uart::vals::RxTrigger }
+enum/uart::vals::RxTrigger:
+  bit_size: 2
+  variants:
+    - { name: ONE, value: 0 }
+    - { name: QUARTER, value: 1 }
+    - { name: HALF, value: 2 }
+    - { name: FULL_MINUS_2, value: 3 }
+fieldset/uart::regs::Lcr:
+  fields:
+    - { name: dls, bit_offset: 0, bit_size: 2, enum: uart::vals::DataBits }
+    - { name: stop, bit_offset: 2, bit_size: 1, description: "0 = 1 stop bit, 1 = 2 (1.5 with 5 data bits)." }
+    - { name: pen, bit_offset: 3, bit_size: 1, description: Parity enable. }
+    - { name: eps, bit_offset: 4, bit_size: 1, description: Even parity. }
+    - { name: bc, bit_offset: 6, bit_size: 1, description: Break control. }
+    - { name: dlab, bit_offset: 7, bit_size: 1, description: Divisor latch access. }
+enum/uart::vals::DataBits:
+  bit_size: 2
+  variants:
+    - { name: BITS5, value: 0 }
+    - { name: BITS6, value: 1 }
+    - { name: BITS7, value: 2 }
+    - { name: BITS8, value: 3 }
+fieldset/uart::regs::Lsr:
+  fields:
+    - { name: dr, bit_offset: 0, bit_size: 1, description: Data ready. }
+    - { name: oe, bit_offset: 1, bit_size: 1, description: Overrun error. }
+    - { name: pe, bit_offset: 2, bit_size: 1, description: Parity error. }
+    - { name: fe, bit_offset: 3, bit_size: 1, description: Framing error. }
+    - { name: bi, bit_offset: 4, bit_size: 1, description: Break interrupt. }
+    - { name: thre, bit_offset: 5, bit_size: 1 }
+    - { name: temt, bit_offset: 6, bit_size: 1, description: Transmitter empty. }
+    - { name: rfe, bit_offset: 7, bit_size: 1, description: Receiver FIFO error. }
+fieldset/uart::regs::Usr:
+  fields:
+    - { name: busy, bit_offset: 0, bit_size: 1 }
+    - { name: tfnf, bit_offset: 1, bit_size: 1, description: TX FIFO not full. }
+    - { name: tfe, bit_offset: 2, bit_size: 1, description: TX FIFO empty. }
+    - { name: rfne, bit_offset: 3, bit_size: 1, description: RX FIFO not empty. }
+    - { name: rff, bit_offset: 4, bit_size: 1, description: RX FIFO full. }

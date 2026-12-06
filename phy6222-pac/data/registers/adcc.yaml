@@ -1,0 +1,12 @@
+block/adcc::Adcc:
+  description: ADC controller. Each channel fills 32 samples at `sample[ch * 32 ..]`; channel n's samples land in the buffer of n ^ 1 (pairs are swapped).
+  items:
+    - { name: enable, byte_offset: 0x00 }
+    - { name: control, byte_offset: 0x0c, array: { len: 4, stride: 4 } }
+    - { name: compare_reset, byte_offset: 0x1c }
+    - { name: int_pointer, byte_offset: 0x20, array: { len: 2, stride: 4 } }
+    - { name: intr_mask, byte_offset: 0x34 }
+    - { name: intr_clear, byte_offset: 0x38, access: Write }
+    - { name: intr_status, byte_offset: 0x3c, access: Read }
+    - { name: compare_cfg, byte_offset: 0x40, array: { len: 8, stride: 4 } }
+    - { name: sample, byte_offset: 0x400, access: Read, array: { len: 256, stride: 4 }, description: "12-bit samples (low 12 bits)." }

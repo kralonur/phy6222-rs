@@ -1,0 +1,54 @@
+block/spif::Spif:
+  description: SPI flash controller (Cadence QSPI). Erase and program go through `fcmd`.
+  items:
+    - { name: config, byte_offset: 0x00, fieldset: spif::regs::Config }
+    - { name: read_instr, byte_offset: 0x04 }
+    - { name: write_instr, byte_offset: 0x08 }
+    - { name: delay, byte_offset: 0x0c }
+    - { name: rddata_capture, byte_offset: 0x10 }
+    - { name: dev_size, byte_offset: 0x14 }
+    - { name: sram_part, byte_offset: 0x18 }
+    - { name: indirect_ahb_addr_trig, byte_offset: 0x1c }
+    - { name: dma_peripheral, byte_offset: 0x20 }
+    - { name: remap, byte_offset: 0x24 }
+    - { name: mode_bit, byte_offset: 0x28 }
+    - { name: sram_fill_level, byte_offset: 0x2c, access: Read }
+    - { name: tx_threshold, byte_offset: 0x30 }
+    - { name: rx_threshold, byte_offset: 0x34 }
+    - { name: wr_completion_ctrl, byte_offset: 0x38 }
+    - { name: poll_expire, byte_offset: 0x3c }
+    - { name: int_status, byte_offset: 0x40 }
+    - { name: int_mask, byte_offset: 0x44 }
+    - { name: low_wr_protection, byte_offset: 0x50 }
+    - { name: up_wr_protection, byte_offset: 0x54 }
+    - { name: wr_protection, byte_offset: 0x58 }
+    - { name: indirect_rd, byte_offset: 0x60 }
+    - { name: indirect_rd_watermark, byte_offset: 0x64 }
+    - { name: indirect_rd_start_addr, byte_offset: 0x68 }
+    - { name: indirect_rd_num, byte_offset: 0x6c }
+    - { name: indirect_wr, byte_offset: 0x70 }
+    - { name: indirect_wr_watermark, byte_offset: 0x74 }
+    - { name: indirect_wr_start_addr, byte_offset: 0x78 }
+    - { name: indirect_wr_cnt, byte_offset: 0x7c }
+    - { name: indirect_ahb_trig_addr_range, byte_offset: 0x80 }
+    - { name: fcmd, byte_offset: 0x90, fieldset: spif::regs::Fcmd, description: Flash command. }
+    - { name: fcmd_addr, byte_offset: 0x94 }
+    - { name: fcmd_rddata, byte_offset: 0xa0, access: Read, array: { len: 2, stride: 4 } }
+    - { name: fcmd_wrdata, byte_offset: 0xa8, array: { len: 2, stride: 4 } }
+    - { name: poll_fstatus, byte_offset: 0xb0, access: Read }
+fieldset/spif::regs::Config:
+  fields:
+    - { name: enable, bit_offset: 0, bit_size: 1 }
+    - { name: idle, bit_offset: 31, bit_size: 1, description: Controller idle. }
+fieldset/spif::regs::Fcmd:
+  fields:
+    - { name: execute, bit_offset: 0, bit_size: 1, description: Start the command. }
+    - { name: busy, bit_offset: 1, bit_size: 1, description: Command in progress. }
+    - { name: dummy, bit_offset: 7, bit_size: 5, description: Dummy cycles. }
+    - { name: wrlen, bit_offset: 12, bit_size: 3, description: Write data bytes - 1. }
+    - { name: wren, bit_offset: 15, bit_size: 1, description: Command has write data. }
+    - { name: addrlen, bit_offset: 16, bit_size: 2, description: Address bytes - 1. }
+    - { name: addren, bit_offset: 19, bit_size: 1, description: Command has an address. }
+    - { name: rdlen, bit_offset: 20, bit_size: 3, description: Read data bytes - 1. }
+    - { name: rden, bit_offset: 23, bit_size: 1, description: Command reads data. }
+    - { name: opcode, bit_offset: 24, bit_size: 8 }

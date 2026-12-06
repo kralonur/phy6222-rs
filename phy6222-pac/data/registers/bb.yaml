@@ -1,0 +1,23 @@
+# Baseband/RF PHY. Undocumented by the vendor: only registers the HAL uses,
+# named from the SDK (`rf_phy_driver.c`, `ll_hw_drv.c`, `patch.c`).
+block/bb::Bb:
+  description: 2.4 GHz baseband and RF PHY.
+  items:
+    - { name: pkt_len, byte_offset: 0x0c, description: "Max packet length (bits 7:0); CTE RX supplement (15:8)." }
+    - { name: tpcal, byte_offset: 0x94, fieldset: bb::regs::Tpcal }
+    - { name: pll_ctrl, byte_offset: 0xa0, description: "PLL auto override: 0x0e forces, 0 releases." }
+    - { name: tx_ctrl, byte_offset: 0xa4, description: "TX auto, TP modulation (bit 6), PA ramp (bit 8)." }
+    - { name: rf_chn, byte_offset: 0xb4, fieldset: bb::regs::RfChn }
+    - { name: trx_settle, byte_offset: 0xbc }
+    - { name: spur_ctrl, byte_offset: 0x11c, fieldset: bb::regs::SpurCtrl }
+    - { name: crc_fmt, byte_offset: 0x124 }
+fieldset/bb::regs::RfChn:
+  fields:
+    - { name: chn, bit_offset: 0, bit_size: 8, description: "RF channel, 2400 + chn MHz." }
+    - { name: foff, bit_offset: 8, bit_size: 8, array: { len: 2, stride: 8 }, description: "Frequency offset trim (two copies, same value)." }
+fieldset/bb::regs::SpurCtrl:
+  fields:
+    - { name: notch, bit_offset: 8, bit_size: 4, description: "Spur notch filter (3 on 16 MHz harmonics)." }
+fieldset/bb::regs::Tpcal:
+  fields:
+    - { name: cal, bit_offset: 0, bit_size: 8, description: Two-point modulation calibration for the channel. }

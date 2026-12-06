@@ -1,0 +1,4 @@
+block/com::Com:
+  description: Inter-core mailbox and peripheral role selection.
+  items:
+    - { name: peri_master_select, byte_offset: 0x2c, description: "SPIn master: set bits n and n + 4." }

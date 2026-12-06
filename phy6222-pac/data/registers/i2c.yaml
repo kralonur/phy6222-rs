@@ -1,0 +1,77 @@
+block/i2c::I2c:
+  description: DesignWare APB I2C (8-entry FIFOs). A STOP is sent when the TX FIFO runs empty in master mode.
+  items:
+    - { name: con, byte_offset: 0x00, fieldset: i2c::regs::Con }
+    - { name: tar, byte_offset: 0x04, description: "Target address (write with ENABLE = 0)." }
+    - { name: sar, byte_offset: 0x08 }
+    - { name: data_cmd, byte_offset: 0x10, fieldset: i2c::regs::DataCmd }
+    - { name: ss_scl_hcnt, byte_offset: 0x14 }
+    - { name: ss_scl_lcnt, byte_offset: 0x18 }
+    - { name: fs_scl_hcnt, byte_offset: 0x1c }
+    - { name: fs_scl_lcnt, byte_offset: 0x20 }
+    - { name: intr_stat, byte_offset: 0x2c, access: Read, fieldset: i2c::regs::Intr }
+    - { name: intr_mask, byte_offset: 0x30, fieldset: i2c::regs::Intr }
+    - { name: raw_intr_stat, byte_offset: 0x34, access: Read, fieldset: i2c::regs::Intr }
+    - { name: rx_tl, byte_offset: 0x38 }
+    - { name: tx_tl, byte_offset: 0x3c }
+    - { name: clr_intr, byte_offset: 0x40, access: Read, description: Reading clears all interrupts. }
+    - { name: clr_rx_under, byte_offset: 0x44, access: Read }
+    - { name: clr_rx_over, byte_offset: 0x48, access: Read }
+    - { name: clr_tx_over, byte_offset: 0x4c, access: Read }
+    - { name: clr_rd_req, byte_offset: 0x50, access: Read }
+    - { name: clr_tx_abrt, byte_offset: 0x54, access: Read }
+    - { name: clr_rx_done, byte_offset: 0x58, access: Read }
+    - { name: clr_activity, byte_offset: 0x5c, access: Read }
+    - { name: clr_stop_det, byte_offset: 0x60, access: Read }
+    - { name: clr_start_det, byte_offset: 0x64, access: Read }
+    - { name: clr_gen_call, byte_offset: 0x68, access: Read }
+    - { name: enable, byte_offset: 0x6c }
+    - { name: status, byte_offset: 0x70, access: Read, fieldset: i2c::regs::Status }
+    - { name: txflr, byte_offset: 0x74, access: Read }
+    - { name: rxflr, byte_offset: 0x78, access: Read }
+    - { name: sda_hold, byte_offset: 0x7c }
+    - { name: tx_abrt_source, byte_offset: 0x80, access: Read, fieldset: i2c::regs::TxAbrtSource }
+    - { name: dma_cr, byte_offset: 0x88 }
+    - { name: dma_tdlr, byte_offset: 0x8c, description: DMA transmit data level. }
+    - { name: dma_rdlr, byte_offset: 0x90, description: DMA receive data level. }
+    - { name: enable_status, byte_offset: 0x9c, access: Read }
+fieldset/i2c::regs::Con:
+  fields:
+    - { name: master_mode, bit_offset: 0, bit_size: 1 }
+    - { name: speed, bit_offset: 1, bit_size: 2, enum: i2c::vals::Speed }
+    - { name: restart_en, bit_offset: 5, bit_size: 1 }
+    - { name: slave_disable, bit_offset: 6, bit_size: 1 }
+enum/i2c::vals::Speed:
+  bit_size: 2
+  variants:
+    - { name: STANDARD, value: 1, description: 100 kHz. }
+    - { name: FAST, value: 2, description: 400 kHz. }
+fieldset/i2c::regs::DataCmd:
+  fields:
+    - { name: dat, bit_offset: 0, bit_size: 8 }
+    - { name: cmd, bit_offset: 8, bit_size: 1, description: "1 = read." }
+fieldset/i2c::regs::Intr:
+  fields:
+    - { name: rx_under, bit_offset: 0, bit_size: 1 }
+    - { name: rx_over, bit_offset: 1, bit_size: 1 }
+    - { name: rx_full, bit_offset: 2, bit_size: 1 }
+    - { name: tx_over, bit_offset: 3, bit_size: 1 }
+    - { name: tx_empty, bit_offset: 4, bit_size: 1 }
+    - { name: rd_req, bit_offset: 5, bit_size: 1 }
+    - { name: tx_abrt, bit_offset: 6, bit_size: 1 }
+    - { name: rx_done, bit_offset: 7, bit_size: 1 }
+    - { name: activity, bit_offset: 8, bit_size: 1 }
+    - { name: stop_det, bit_offset: 9, bit_size: 1 }
+    - { name: start_det, bit_offset: 10, bit_size: 1 }
+fieldset/i2c::regs::Status:
+  fields:
+    - { name: activity, bit_offset: 0, bit_size: 1 }
+    - { name: tfnf, bit_offset: 1, bit_size: 1, description: TX FIFO not full. }
+    - { name: tfe, bit_offset: 2, bit_size: 1, description: TX FIFO empty. }
+    - { name: rfne, bit_offset: 3, bit_size: 1, description: RX FIFO not empty. }
+    - { name: mst_activity, bit_offset: 5, bit_size: 1 }
+fieldset/i2c::regs::TxAbrtSource:
+  fields:
+    - { name: addr7_noack, bit_offset: 0, bit_size: 1 }
+    - { name: txdata_noack, bit_offset: 3, bit_size: 1 }
+    - { name: arb_lost, bit_offset: 12, bit_size: 1 }

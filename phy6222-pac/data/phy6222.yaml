@@ -1,0 +1,125 @@
+# PHY6222 / PHY6252 device: peripherals and interrupts.
+# Source: Phyplus SDK `mcu_phy_bumbee.h`, `bus_dev.h`, `ll_hw_drv.h`.
+device/PHY6222:
+  nvic_priority_bits: 2
+  peripherals:
+    - name: PCR
+      description: Clock gating and resets.
+      base_address: 0x40000000
+      block: pcr::Pcr
+    - name: TIM1
+      base_address: 0x40001000
+      block: timer::Timer
+    - name: TIM2
+      base_address: 0x40001014
+      block: timer::Timer
+    - name: TIM3
+      base_address: 0x40001028
+      block: timer::Timer
+    - name: TIM4
+      base_address: 0x4000103c
+      block: timer::Timer
+    - name: TIM5
+      base_address: 0x40001050
+      block: timer::Timer
+    - name: TIM6
+      base_address: 0x40001064
+      block: timer::Timer
+    - name: TIMS
+      description: Combined timer status and interrupt acknowledgement.
+      base_address: 0x400010a0
+      block: timer::Timers
+    - name: WDT
+      base_address: 0x40002000
+      block: wdt::Wdt
+    - name: COM
+      base_address: 0x40003000
+      block: com::Com
+    - name: IOMUX
+      description: Pin function multiplexing.
+      base_address: 0x40003800
+      block: iomux::Iomux
+    - name: UART0
+      base_address: 0x40004000
+      block: uart::Uart
+    - name: I2C0
+      base_address: 0x40005000
+      block: i2c::I2c
+    - name: I2C1
+      base_address: 0x40005800
+      block: i2c::I2c
+    - name: SPI0
+      base_address: 0x40006000
+      block: spi::Spi
+    - name: SPI1
+      base_address: 0x40007000
+      block: spi::Spi
+    - name: GPIO
+      base_address: 0x40008000
+      block: gpio::Gpio
+    - name: UART1
+      base_address: 0x40009000
+      block: uart::Uart
+    - name: QDEC
+      description: Quadrature decoder.
+      base_address: 0x4000b000
+      block: qdec::Qdec
+    - name: SPIF
+      description: SPI flash controller (XIP at 0x11000000).
+      base_address: 0x4000c800
+      block: spif::Spif
+    - name: KSCAN
+      description: Keyboard matrix scanner.
+      base_address: 0x4000d0c0
+      block: kscan::Kscan
+    - name: PWM
+      base_address: 0x4000e000
+      block: pwm::Pwm
+    - name: AON
+      description: Always-on domain - power, 32 kHz clocks, RTC, pads, retention.
+      base_address: 0x4000f000
+      block: aon::Aon
+    - name: DMAC
+      description: Direct memory access controller.
+      base_address: 0x40010000
+      block: dmac::Dmac
+    - name: AES
+      description: Link-layer AES-128 engine.
+      base_address: 0x40040000
+      block: aes::Aes
+    - name: ADCC
+      description: ADC controller.
+      base_address: 0x40050000
+      block: adcc::Adcc
+    - name: BB
+      description: 2.4 GHz baseband and RF PHY.
+      base_address: 0x40030000
+      block: bb::Bb
+    - name: LL
+      description: Link-layer packet engine of the baseband.
+      base_address: 0x40031000
+      block: ll::Ll
+  interrupts:
+    - { name: BB, value: 4, description: Baseband }
+    - { name: KSCAN, value: 5 }
+    - { name: RTC, value: 6 }
+    - { name: WDT, value: 10 }
+    - { name: UART0, value: 11 }
+    - { name: I2C0, value: 12 }
+    - { name: I2C1, value: 13 }
+    - { name: SPI0, value: 14 }
+    - { name: SPI1, value: 15 }
+    - { name: GPIO, value: 16 }
+    - { name: UART1, value: 17 }
+    - { name: SPIF, value: 18 }
+    - { name: DMAC, value: 19 }
+    - { name: TIM1, value: 20 }
+    - { name: TIM2, value: 21 }
+    - { name: TIM3, value: 22 }
+    - { name: TIM4, value: 23 }
+    - { name: TIM5, value: 24 }
+    - { name: TIM6, value: 25 }
+    - { name: AES, value: 28 }
+    - { name: ADCC, value: 29 }
+    - { name: QDEC, value: 30 }
+    - { name: RNG, value: 31 }

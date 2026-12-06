@@ -1,0 +1,12 @@
+block/aes::Aes:
+  description: AES-128 engine of the link layer (ECB single-block and CCM modes). Words are most significant first.
+  items:
+    - { name: enable, byte_offset: 0x00 }
+    - { name: mode, byte_offset: 0x04 }
+    - { name: len, byte_offset: 0x0c, description: CCM payload length and header. }
+    - { name: int_en, byte_offset: 0x10 }
+    - { name: int_status, byte_offset: 0x14 }
+    - { name: key, byte_offset: 0x20, array: { len: 4, stride: 4 }, description: "Key; word 3 holds bytes 0..4." }
+    - { name: din, byte_offset: 0x30, array: { len: 4, stride: 4 }, description: "Input block; word 3 holds bytes 0..4." }
+    - { name: dout, byte_offset: 0x50, access: Read, array: { len: 4, stride: 4 }, description: "Output block; word 3 holds bytes 0..4." }
+    - { name: fifo, byte_offset: 0x100, array: { len: 64, stride: 4 }, description: CCM data FIFO. }

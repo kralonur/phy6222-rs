@@ -1,0 +1,51 @@
+# PHY6222 SDK qdec.h: ENABLE_CHN, *_INT_*, SET_MODE_*, SET_HIT_* and GET_CNT_*.
+block/qdec::Qdec:
+  items:
+    - { name: enable, byte_offset: 0x00, fieldset: qdec::regs::Enable }
+    - { name: int_enable, byte_offset: 0x04, fieldset: qdec::regs::IntEnable }
+    - { name: int_clear, byte_offset: 0x08, access: Write, fieldset: qdec::regs::IntFlags, description: Write one to clear the corresponding interrupt. }
+    - { name: int_status, byte_offset: 0x0c, access: Read, fieldset: qdec::regs::IntFlags }
+    - { name: ch, byte_offset: 0x10, array: { len: 3, stride: 0x14 }, block: qdec::Channel }
+block/qdec::Channel:
+  items:
+    - { name: mode, byte_offset: 0x00, fieldset: qdec::regs::Mode }
+    - { name: quadrature_hit, byte_offset: 0x04, description: Quadrature count match value. }
+    - { name: index_hit, byte_offset: 0x08, description: Index count match value. }
+    - { name: quadrature_count, byte_offset: 0x0c, access: Read }
+    - { name: index_count, byte_offset: 0x10, access: Read }
+fieldset/qdec::regs::Enable:
+  fields:
+    - { name: channel, bit_offset: 0, bit_size: 1, array: { len: 3, stride: 4 } }
+fieldset/qdec::regs::IntFlags:
+  fields:
+    - { name: quadrature, bit_offset: 0, bit_size: 1, array: { len: 3, stride: 8 } }
+    - { name: index, bit_offset: 4, bit_size: 1, array: { len: 3, stride: 8 } }
+    - { name: f20, bit_offset: 24, bit_size: 1, array: { len: 3, stride: 2 }, description: Quadrature counter wraps from all ones to zero. }
+    - { name: zero_to_f, bit_offset: 25, bit_size: 1, array: { len: 3, stride: 2 }, description: Quadrature counter wraps from zero to all ones. }
+fieldset/qdec::regs::IntEnable:
+  extends: qdec::regs::IntFlags
+  fields:
+    - { name: quadrature_mode, bit_offset: 2, bit_size: 1, array: { len: 3, stride: 8 }, enum: qdec::vals::IntMode }
+    - { name: index_mode, bit_offset: 6, bit_size: 1, array: { len: 3, stride: 8 }, enum: qdec::vals::IntMode }
+fieldset/qdec::regs::Mode:
+  fields:
+    - { name: quadrature, bit_offset: 0, bit_size: 2, enum: qdec::vals::QuadratureMode }
+    - { name: index, bit_offset: 16, bit_size: 2, enum: qdec::vals::IndexMode }
+enum/qdec::vals::IntMode:
+  bit_size: 1
+  variants:
+    - { name: Change, value: 0 }
+    - { name: Match, value: 1 }
+enum/qdec::vals::QuadratureMode:
+  bit_size: 2
+  variants:
+    - { name: X1, value: 1 }
+    - { name: X2, value: 2 }
+    - { name: X4, value: 3 }
+enum/qdec::vals::IndexMode:
+  bit_size: 2
+  variants:
+    - { name: HighLevel, value: 0 }
+    - { name: RisingEdge, value: 1 }
+    - { name: FallingEdge, value: 2 }
+    - { name: BothEdges, value: 3 }

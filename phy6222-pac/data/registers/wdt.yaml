@@ -1,0 +1,14 @@
+block/wdt::Wdt:
+  description: DesignWare APB watchdog, clocked from the 32 kHz oscillator. Cannot be stopped once enabled.
+  items:
+    - { name: cr, byte_offset: 0x00, fieldset: wdt::regs::Cr }
+    - { name: torr, byte_offset: 0x04, description: "Timeout 2 s << n (n = 0..=7)." }
+    - { name: ccvr, byte_offset: 0x08, access: Read }
+    - { name: crr, byte_offset: 0x0c, access: Write, description: "Write 0x76 to restart the counter." }
+    - { name: stat, byte_offset: 0x10, access: Read }
+    - { name: eoi, byte_offset: 0x14, access: Read }
+fieldset/wdt::regs::Cr:
+  fields:
+    - { name: wdt_en, bit_offset: 0, bit_size: 1 }
+    - { name: rmod, bit_offset: 1, bit_size: 1, description: "0 = reset on timeout, 1 = interrupt first." }
+    - { name: rpl, bit_offset: 2, bit_size: 3, description: Reset pulse length. }
