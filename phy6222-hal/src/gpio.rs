@@ -11,6 +11,7 @@ use core::convert::Infallible;
 
 /// Pad pull resistor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(u8)]
 pub enum Pull {
     /// Floating.
@@ -25,6 +26,7 @@ pub enum Pull {
 
 /// Logic level.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Level {
     /// Low.
     Low,
@@ -65,6 +67,59 @@ const PULL: [(u8, u8); 23] = [
     (3, 13),
 ];
 
+/// Hardware pad number (`P0`..`P34`) for each dense pin index (`0..=22`), matching SDK `c_gpio_index`.
+pub(crate) const PAD_INDEX: [u8; 23] = [
+    0, 1, 2, 3, 7, 9, 10, 11, 14, 15, 16, 17, 18, 20, 23, 24, 25, 26, 27, 31, 32, 33, 34,
+];
+
+/// Dense index of P16 and P17 (shared with the optional external 32.768 kHz crystal).
+pub(crate) const PIN_P16: u8 = 10;
+pub(crate) const PIN_P17: u8 = 11;
+
+pub(crate) fn set_pull_raw(pin: u8, pull: Pull) {
+    let (i, lo) = PULL[usize::from(pin)];
+    // P31..P34 pulls live in PMCTL0.
+    let reg = if i < 3 {
+        pac::AON.ioctl(usize::from(i))
+    } else {
+        unsafe { pac::common::Reg::from_ptr(pac::AON.pmctl0().as_ptr().cast()) }
+    };
+    // Several pins share every pad and port register. An IRQ may own another pin.
+    critical_section::with(|_| reg.modify(|v| *v = (*v & !(3 << lo)) | ((pull as u32) << lo)));
+}
+
+/// Configures a pin as a GPIO input with AON edge-wakeup polarity and mask enabled.
+pub(crate) fn configure_wakeup_raw(pin: u8, falling: bool) {
+    let bit = 1u32 << pin;
+    let (i, lo) = PULL[usize::from(pin)];
+    let pol_bit = 1u32 << (lo - 1);
+    let pad = PAD_INDEX[usize::from(pin)];
+
+    set_pull_raw(pin, if falling { Pull::UpStrong } else { Pull::Down });
+    critical_section::with(|_| {
+        pac::IOMUX.full_mux0_en().modify(|v| *v &= !bit);
+        pac::GPIO.swporta_ddr().modify(|v| *v &= !bit);
+        pac::GPIO.inttype_level().modify(|v| *v |= bit);
+        let pol_reg = if i < 3 {
+            pac::AON.ioctl(usize::from(i))
+        } else {
+            unsafe { pac::common::Reg::from_ptr(pac::AON.pmctl0().as_ptr().cast()) }
+        };
+        pol_reg.modify(|v| {
+            if falling {
+                *v |= pol_bit;
+            } else {
+                *v &= !pol_bit;
+            }
+        });
+        if pad < 32 {
+            pac::AON.wakeup_mask(0).modify(|v| *v |= 1u32 << pad);
+        } else {
+            pac::AON.wakeup_mask(1).modify(|v| *v |= 1u32 << (pad - 32));
+        }
+    });
+}
+
 /// P11 is the first of the analog-capable pins (P11..P25).
 const ANALOG_FIRST: u8 = 7;
 const ANALOG_LAST: u8 = 16;
@@ -77,15 +132,7 @@ pub(crate) trait SealedPin {
     }
 
     fn set_pull(&self, pull: Pull) {
-        let (i, lo) = PULL[usize::from(self.pin())];
-        // P31..P34 pulls live in PMCTL0.
-        let reg = if i < 3 {
-            pac::AON.ioctl(usize::from(i))
-        } else {
-            unsafe { pac::common::Reg::from_ptr(pac::AON.pmctl0().as_ptr().cast()) }
-        };
-        // Several pins share every pad and port register. An IRQ may own another pin.
-        critical_section::with(|_| reg.modify(|v| *v = (*v & !(3 << lo)) | ((pull as u32) << lo)));
+        set_pull_raw(self.pin(), pull);
     }
 
     /// Plain GPIO: no peripheral function, no analog function.

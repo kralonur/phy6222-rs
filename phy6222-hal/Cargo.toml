@@ -14,9 +14,21 @@ bench = false
 default = ["time-driver"]
 ## Embassy time driver: RTC (32.768 kHz) as the clock, TIMER5 as the alarm.
 time-driver = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
+## Enable `defmt::Format` implementations on HAL types and Embassy dependencies.
+defmt = [
+    "dep:defmt",
+    "embassy-hal-internal/defmt",
+    "embassy-sync/defmt",
+    "embassy-time/defmt",
+]
+## Emit a Cortex-M vector header (`[initial_sp, reset_entry]`) at the start of
+## `.app_entry` so the chip's mask ROM can boot the image directly from flash
+## without a custom second-stage bootloader.
+rom-boot = []
 
 [dependencies]
 phy6222-pac = { path = "../phy6222-pac", features = ["rt"] }
+defmt = { version = "1", optional = true }
 embassy-hal-internal = { version = "0.5", features = ["cortex-m", "prio-bits-2"] }
 embassy-sync = "0.9"
 embassy-time = "0.5"
@@ -34,7 +46,7 @@ rand_core = "0.9"
 
 [lints.rust]
 # cfgs referenced by embassy-hal-internal macros; this HAL is its own runtime.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("rt", "defmt"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("rt"))'] }
 
 [target.'cfg(target_arch = "arm")'.dev-dependencies]
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }

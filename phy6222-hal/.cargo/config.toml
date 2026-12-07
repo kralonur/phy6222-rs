@@ -1,6 +1,4 @@
-# Examples: cargo +nightly build --release --example blinky
+# Build examples on stable Rust (requires `rustup target add thumbv6m-none-eabi`):
+#   cargo build --release --examples
 [build]
 target = "thumbv6m-none-eabi"
-
-[unstable]
-build-std = ["core"]

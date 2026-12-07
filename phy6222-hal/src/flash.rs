@@ -166,6 +166,21 @@ pub enum Error {
     Program(i32),
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for Error {
+    fn format(&self, f: defmt::Formatter) {
+        match *self {
+            Self::Request(NorFlashErrorKind::NotAligned) => defmt::write!(f, "Request(NotAligned)"),
+            Self::Request(NorFlashErrorKind::OutOfBounds) => defmt::write!(f, "Request(OutOfBounds)"),
+            Self::Request(_) => defmt::write!(f, "Request(Other)"),
+            Self::Timeout => defmt::write!(f, "Timeout"),
+            Self::WriteEnable => defmt::write!(f, "WriteEnable"),
+            Self::Protected => defmt::write!(f, "Protected"),
+            Self::Program(code) => defmt::write!(f, "Program({})", code),
+        }
+    }
+}
+
 impl NorFlashError for Error {
     fn kind(&self) -> NorFlashErrorKind {
         match *self {

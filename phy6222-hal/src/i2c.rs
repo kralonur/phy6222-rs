@@ -26,6 +26,7 @@ const FIFO_DEPTH: usize = 8;
 
 /// Bus speed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Frequency {
     /// 100 kHz.
     Standard,
@@ -36,6 +37,7 @@ pub enum Frequency {
 /// I2C configuration.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
     /// Bus speed.
     pub frequency: Frequency,
@@ -59,6 +61,7 @@ impl Default for Config {
 
 /// I2C error.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum Error {
     /// The address was not acknowledged.

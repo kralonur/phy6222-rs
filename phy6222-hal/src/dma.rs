@@ -27,6 +27,7 @@ const POLL_LIMIT: usize = 100_000;
 
 /// Copy rejected before the DMA channel was started.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
     /// Source and destination lengths differ.
     LengthMismatch,

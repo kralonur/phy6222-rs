@@ -21,6 +21,7 @@ static ACTIVE: AtomicU8 = AtomicU8::new(0);
 /// Channel configuration.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
     /// Prescaler: counter clock = 16 MHz / 2^`divider` (0..=7).
     pub divider: u8,

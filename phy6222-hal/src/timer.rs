@@ -15,6 +15,7 @@ const TICKS_PER_US: u32 = TICK_HZ / 1_000_000;
 
 /// Timer reload behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Mode {
     /// Stops the timer when the first expiry is observed by [`Timer::poll_expired`].
     OneShot,
@@ -24,6 +25,7 @@ pub enum Mode {
 
 /// Error starting a timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
     /// The period is zero or exceeds `2^30` microseconds.
     InvalidPeriod,

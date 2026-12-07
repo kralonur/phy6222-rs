@@ -7,6 +7,7 @@ use crate::{Peri, peripherals};
 
 /// Watchdog timeout.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(u8)]
 pub enum Timeout {
     /// About 2 s.

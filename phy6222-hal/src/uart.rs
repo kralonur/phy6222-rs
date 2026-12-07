@@ -25,6 +25,7 @@ const FIFO_DEPTH: usize = 16;
 
 /// A UART receive error. Transmitting does not consume pending receive errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum Error {
     /// The hardware RX FIFO overran and lost data.
@@ -116,6 +117,7 @@ fn register_waker(slot: &Cell<Option<Waker>>, waker: &Waker) {
 
 /// Parity.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Parity {
     /// No parity bit.
     None,
@@ -128,6 +130,7 @@ pub enum Parity {
 /// UART configuration (8 data bits, 1 stop bit).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
     /// Baud rate.
     pub baudrate: u32,

@@ -22,6 +22,7 @@ const SAMPLES: usize = 30;
 
 /// Input range.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Range {
     /// Through the internal attenuator: about 0..3.6 V.
     #[default]
@@ -116,6 +117,7 @@ impl<'d> Channel<'d> {
 
 /// The ADC did not complete within the blocking poll budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Timeout;
 
 fn wait_for_samples(channel: u8, mut status: impl FnMut() -> u32) -> Result<(), Timeout> {

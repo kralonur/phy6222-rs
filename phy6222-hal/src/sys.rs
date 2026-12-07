@@ -1,7 +1,7 @@
 //! SoC bring-up, reset, delays and factory data.
 
-use crate::pac;
-use crate::rom;
+use crate::config::{RtcClock, SysClk};
+use crate::{gpio, pac, rom};
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -97,9 +97,9 @@ pub fn xtal16m_current(v: u8) {
     pac::AON.xtal_16m_ctrl().modify(|w| w.set_current(v & 0x03));
 }
 
-/// Brings the SoC up on the 16 MHz crystal with the 32 kHz RC oscillator
-/// for the RTC, and interrupts enabled. Sleep stays disabled.
-pub(crate) fn init() {
+/// Brings the SoC up on the configured system and RTC clocks, with interrupts
+/// enabled. Sleep stays disabled.
+pub(crate) fn init(sys_clk: SysClk, rtc_clk: RtcClock) {
     unsafe { rom::drv_irq_init() };
     init_jump_table();
     init_global_config();
@@ -121,15 +121,33 @@ pub(crate) fn init() {
     unsafe {
         let boot_init: extern "C" fn() = core::mem::transmute(rom::BOOT_INIT);
         boot_init();
-        rom::clk_init(u32::from(read_volatile(&raw const rom::g_system_clk)));
+        write_volatile(&raw mut rom::g_system_clk, sys_clk as u8);
+        write_volatile(
+            (&raw mut global_config as *mut u32).add(CLOCK_SETTING),
+            u32::from(sys_clk as u8),
+        );
+        rom::clk_init(u32::from(sys_clk as u8));
     }
 
-    // 32 kHz RC oscillator for the RTC
-    pac::AON.pmctl0().modify(|w| w.set_clk32k_cfg(0x05));
-    pac::AON.pmctl2_0().modify(|w| {
-        w.set_rc32k_trim(0x3fb);
-        w.set_sw_clk32k(true);
-    });
+    match rtc_clk {
+        RtcClock::Rc32k => {
+            // Internal 32 kHz RC oscillator for the RTC
+            pac::AON.pmctl0().modify(|w| w.set_clk32k_cfg(0x05));
+            pac::AON.pmctl2_0().modify(|w| {
+                w.set_rc32k_trim(0x3fb);
+                w.set_sw_clk32k(true);
+            });
+        }
+        RtcClock::Xtal32k => {
+            // External 32.768 kHz crystal on P16/P17 (matches SDK `hal_rtc_clock_config`)
+            gpio::set_pull_raw(gpio::PIN_P16, gpio::Pull::None);
+            gpio::set_pull_raw(gpio::PIN_P17, gpio::Pull::None);
+            let pmctl2_0 =
+                unsafe { pac::common::Reg::<u32, pac::common::RW>::from_ptr(pac::AON.pmctl2_0().as_ptr().cast()) };
+            pmctl2_0.modify(|v| *v = (*v & !(1 << 6)) | (0x3 << 8));
+            pac::AON.pmctl0().modify(|w| w.set_clk32k_cfg(0x16));
+        }
+    }
 
     unsafe { rom::disableSleep() };
 
@@ -207,6 +225,21 @@ pub(crate) const SYS_CLK_DBL_32M: u8 = 1;
 /// The ROM's system clock selection (`g_system_clk`).
 pub(crate) fn system_clock() -> u8 {
     unsafe { read_volatile(&raw const rom::g_system_clk) }
+}
+
+/// Active system clock (`HCLK`) selection.
+pub fn sys_clk() -> SysClk {
+    SysClk::from_raw(system_clock())
+}
+
+/// Nominal CPU clock (`HCLK`) frequency in hertz.
+pub fn hclk_hz() -> u32 {
+    sys_clk().hz()
+}
+
+/// Active APB peripheral clock (`PCLK`) frequency in hertz.
+pub fn pclk_hz() -> u32 {
+    unsafe { rom::clk_get_pclk() }
 }
 
 /// Factory BLE MAC, if programmed.

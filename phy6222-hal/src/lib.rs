@@ -35,6 +35,7 @@ pub mod dma;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
+pub mod power;
 pub mod pwm;
 pub mod radio;
 pub mod rng;
@@ -51,10 +52,14 @@ pub mod wdt;
 pub use cortex_m_rt_macros::entry;
 pub use embassy_hal_internal::{Peri, PeripheralType};
 
-embassy_hal_internal::interrupt_mod!(
-    BB, KSCAN, RTC, WDT, UART0, I2C0, I2C1, SPI0, SPI1, GPIO, UART1, SPIF, DMAC, TIM1, TIM2, TIM3, TIM4, TIM5, TIM6,
-    AES, ADCC, QDEC, RNG,
-);
+mod _interrupts {
+    #![allow(clippy::missing_safety_doc)]
+    embassy_hal_internal::interrupt_mod!(
+        BB, KSCAN, RTC, WDT, UART0, I2C0, I2C1, SPI0, SPI1, GPIO, UART1, SPIF, DMAC, TIM1, TIM2, TIM3, TIM4, TIM5,
+        TIM6, AES, ADCC, QDEC, RNG,
+    );
+}
+pub use _interrupts::interrupt;
 
 embassy_hal_internal::peripherals! {
     RADIO,
@@ -154,20 +159,75 @@ macro_rules! bind_interrupts {
 
 /// HAL configuration.
 pub mod config {
+    /// System clock (`HCLK`) source passed to the ROM `clk_init`.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    #[repr(u8)]
+    pub enum SysClk {
+        /// 32 MHz doubler from the 16 MHz crystal (`SYS_CLK_DBL_32M`).
+        Dbl32M = 1,
+        /// 16 MHz external crystal directly (`SYS_CLK_XTAL_16M`, default).
+        #[default]
+        Xtal16M = 2,
+        /// 48 MHz DLL from the 16 MHz crystal (`SYS_CLK_DLL_48M`).
+        Dll48M = 3,
+        /// 64 MHz DLL from the 16 MHz crystal (`SYS_CLK_DLL_64M`).
+        Dll64M = 4,
+    }
+
+    impl SysClk {
+        /// Nominal `HCLK` frequency in hertz.
+        pub const fn hz(self) -> u32 {
+            match self {
+                Self::Xtal16M => 16_000_000,
+                Self::Dbl32M => 32_000_000,
+                Self::Dll48M => 48_000_000,
+                Self::Dll64M => 64_000_000,
+            }
+        }
+
+        /// Decodes a raw `g_system_clk` value, defaulting to [`Self::Xtal16M`].
+        pub(crate) const fn from_raw(raw: u8) -> Self {
+            match raw {
+                1 => Self::Dbl32M,
+                3 => Self::Dll48M,
+                4 => Self::Dll64M,
+                _ => Self::Xtal16M,
+            }
+        }
+    }
+
+    /// 32.768 kHz RTC clock source.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+    pub enum RtcClock {
+        /// Internal 32 kHz RC oscillator (default; requires no external crystal).
+        #[default]
+        Rc32k,
+        /// External 32.768 kHz crystal on P16/P17 (sets both pins floating).
+        Xtal32k,
+    }
+
     /// Passed to [`crate::init`].
     #[non_exhaustive]
-    #[derive(Clone, Copy)]
-    #[cfg_attr(not(feature = "time-driver"), derive(Default))]
+    #[derive(Clone, Copy, Debug)]
+    #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     pub struct Config {
+        /// System clock (`HCLK`) selection.
+        pub sys_clk: SysClk,
+        /// 32.768 kHz RTC clock source.
+        pub rtc_clk: RtcClock,
         /// Priority of the time driver interrupt (TIMER5).
         #[cfg(feature = "time-driver")]
         pub time_interrupt_priority: crate::interrupt::Priority,
     }
 
-    #[cfg(feature = "time-driver")]
     impl Default for Config {
         fn default() -> Self {
             Self {
+                sys_clk: SysClk::Xtal16M,
+                rtc_clk: RtcClock::Rc32k,
+                #[cfg(feature = "time-driver")]
                 time_interrupt_priority: crate::interrupt::Priority::P2,
             }
         }
@@ -178,15 +238,23 @@ pub mod config {
 /// `time-driver`) and returns the peripherals. Call once, first.
 pub fn init(config: config::Config) -> Peripherals {
     let p = Peripherals::take();
-    sys::init();
+    sys::init(config.sys_clk, config.rtc_clk);
     rtc::init();
     gpio::init();
     #[cfg(feature = "time-driver")]
     time_driver::init(config.time_interrupt_priority);
-    #[cfg(not(feature = "time-driver"))]
-    let _ = config;
     p
 }
+
+#[cfg(all(target_arch = "arm", feature = "rom-boot"))]
+core::arch::global_asm!(
+    ".section .rom_vectors, \"a\", %progbits",
+    ".align 2",
+    ".globl _rom_vectors",
+    "_rom_vectors:",
+    ".word _app_stack_top",
+    ".word _app_start",
+);
 
 #[cfg(target_arch = "arm")]
 core::arch::global_asm!(

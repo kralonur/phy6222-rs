@@ -25,6 +25,7 @@ SECTIONS
 
     .text :
     {
+        KEEP(*(.rom_vectors))
         KEEP(*(.app_entry))
         *(.text .text.*)
         *(.rodata .rodata.*)
