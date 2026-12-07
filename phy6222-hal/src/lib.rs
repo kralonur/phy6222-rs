@@ -30,11 +30,13 @@
 pub use phy6222_pac as pac;
 
 pub mod adc;
+pub mod aes;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
 pub mod pwm;
 pub mod radio;
+pub mod rng;
 mod rom;
 pub mod rtc;
 pub mod spi;
