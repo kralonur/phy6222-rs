@@ -29,9 +29,11 @@
 
 pub use phy6222_pac as pac;
 
+pub mod adc;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
+pub mod pwm;
 pub mod radio;
 mod rom;
 pub mod rtc;
@@ -87,6 +89,12 @@ i2c::impl_instance!(I2C0, set_i2c0, I2C0_SCL, I2C0_SDA);
 i2c::impl_instance!(I2C1, set_i2c1, I2C1_SCL, I2C1_SDA);
 spi::impl_instance!(SPI0, set_spi0, 0, SPI0_SCK, SPI0_TX, SPI0_RX);
 spi::impl_instance!(SPI1, set_spi1, 1, SPI1_SCK, SPI1_TX, SPI1_RX);
+pwm::impl_channel!(PWM_CH0, 0);
+pwm::impl_channel!(PWM_CH1, 1);
+pwm::impl_channel!(PWM_CH2, 2);
+pwm::impl_channel!(PWM_CH3, 3);
+pwm::impl_channel!(PWM_CH4, 4);
+pwm::impl_channel!(PWM_CH5, 5);
 uart::impl_instance!(UART1, UART1, set_uart1, UART1_TX, UART1_RX);
 
 /// Binds interrupts to handlers: defines the handler symbols and a unit
