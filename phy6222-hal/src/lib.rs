@@ -31,6 +31,7 @@ pub use phy6222_pac as pac;
 
 pub mod adc;
 pub mod aes;
+pub mod dma;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
@@ -45,6 +46,7 @@ pub mod sys;
 mod time_driver;
 pub mod timer;
 pub mod uart;
+pub mod wdt;
 
 pub use cortex_m_rt_macros::entry;
 pub use embassy_hal_internal::{Peri, PeripheralType};
