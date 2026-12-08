@@ -38,6 +38,7 @@ pub mod gpio;
 pub mod i2c;
 pub mod power;
 pub mod pwm;
+pub mod qdec;
 pub mod radio;
 pub mod rng;
 mod rom;
@@ -119,6 +120,7 @@ embassy_hal_internal::peripherals! {
     PWM_CH4,
     PWM_CH5,
     ADCC,
+    QDEC,
     WDT,
     RNG,
     P0, P1, P2, P3, P7, P9, P10, P11, P14, P15, P16, P17, P18, P20,

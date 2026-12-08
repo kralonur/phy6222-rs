@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Embassy HAL for the Phyplus PHY6222/PHY6252 (Cortex-M0, BLE/802.15.4)"
 readme = "README.md"
+documentation = "https://docs.rs/phy6222-hal"
 keywords = ["no-std", "embedded", "embassy", "phy6222", "hal"]
 categories = ["embedded", "hardware-support", "no-std", "asynchronous"]
 

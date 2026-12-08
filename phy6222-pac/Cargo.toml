@@ -5,6 +5,7 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Peripheral Access Crate for the Phyplus PHY6222/PHY6252"
 readme = "README.md"
+documentation = "https://docs.rs/phy6222-pac"
 keywords = ["no-std", "arm", "cortex-m", "phy6222", "peripherals"]
 categories = ["embedded", "hardware-support", "no-std"]
 
