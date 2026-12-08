@@ -154,6 +154,7 @@ pub struct State {
     rx_errors: Mutex<Cell<u8>>,
     rx_waker: WakerSlot,
     tx_waker: WakerSlot,
+    refs: Mutex<Cell<u8>>,
 }
 
 impl Default for State {
@@ -170,7 +171,23 @@ impl State {
             rx_errors: Mutex::new(Cell::new(0)),
             rx_waker: Mutex::new(Cell::new(None)),
             tx_waker: Mutex::new(Cell::new(None)),
+            refs: Mutex::new(Cell::new(0)),
         }
+    }
+
+    fn set_refs(&self, count: u8) {
+        critical_section::with(|cs| self.refs.borrow(cs).set(count));
+    }
+
+    /// Decrements the active handle count and returns `true` when the last
+    /// owned handle has been dropped.
+    fn release_ref(&self) -> bool {
+        critical_section::with(|cs| {
+            let cell = self.refs.borrow(cs);
+            let remaining = cell.get().saturating_sub(1);
+            cell.set(remaining);
+            remaining == 0
+        })
     }
 
     fn clear_pending(&self) {
@@ -344,6 +361,7 @@ impl<'d> BufferedUart<'d> {
         let s = T::state();
         // Reset software state even if a previous reborrowed handle was forgotten.
         s.clear_pending();
+        s.set_refs(1);
         // SAFETY: the buffer is static and exclusive, and its sole ISR is disabled.
         unsafe { s.rx_buf.init(rx_buffer.as_mut_ptr(), rx_buffer.len()) };
 
@@ -389,81 +407,311 @@ impl<'d> BufferedUart<'d> {
         }
     }
 
+    /// Splits the UART into independent transmit and receive halves.
+    ///
+    /// Both halves can be moved into separate Embassy tasks. The underlying
+    /// UART interrupt and RX ring buffer are torn down once both halves drop.
+    pub fn split(self) -> (BufferedUartTx<'d>, BufferedUartRx<'d>) {
+        let this = core::mem::ManuallyDrop::new(self);
+        this.state.set_refs(2);
+        let tx = BufferedUartTx {
+            regs: this.regs,
+            state: this.state,
+            irq: this.irq,
+            frame_time_us: this.frame_time_us,
+            owned: true,
+            _p: PhantomData,
+        };
+        let rx = BufferedUartRx {
+            regs: this.regs,
+            state: this.state,
+            irq: this.irq,
+            owned: true,
+            _p: PhantomData,
+        };
+        (tx, rx)
+    }
+
+    /// Borrows independent transmit and receive halves without consuming the
+    /// [`BufferedUart`].
+    pub fn split_ref(&mut self) -> (BufferedUartTx<'_>, BufferedUartRx<'_>) {
+        let tx = BufferedUartTx {
+            regs: self.regs,
+            state: self.state,
+            irq: self.irq,
+            frame_time_us: self.frame_time_us,
+            owned: false,
+            _p: PhantomData,
+        };
+        let rx = BufferedUartRx {
+            regs: self.regs,
+            state: self.state,
+            irq: self.irq,
+            owned: false,
+            _p: PhantomData,
+        };
+        (tx, rx)
+    }
+
     /// Writes all of `buf`, waiting for FIFO space.
     pub fn blocking_write(&mut self, buf: &[u8]) {
-        for &b in buf {
-            while !self.regs.usr().read().tfnf() {}
-            self.regs.thr().write_value(u32::from(b));
-        }
+        blocking_write_inner(self.regs, buf);
     }
 
     /// Waits until everything written has left the transmitter.
     pub fn blocking_flush(&mut self) {
-        while !self.tx_idle() {}
-    }
-
-    fn tx_idle(&self) -> bool {
-        if !self.regs.usr().read().tfe() {
-            return false;
-        }
-        let (temt, waker) = critical_section::with(|cs| self.state.service_rx(self.regs, cs));
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-        temt
-    }
-
-    async fn wait_tx(&mut self, ready: impl Fn(pac::uart::regs::Usr) -> bool) {
-        let regs = self.regs;
-        let state = self.state;
-        let _cleanup = OnDrop::new(|| {
-            let waker = critical_section::with(|cs| {
-                let waker = state.tx_waker.borrow(cs).take();
-                if waker.is_some() {
-                    regs.ier().modify(|w| w.set_etbei(false));
-                }
-                waker
-            });
-            drop(waker);
-        });
-        poll_fn(|cx| {
-            critical_section::with(|cs| {
-                if ready(regs.usr().read()) {
-                    Poll::Ready(())
-                } else {
-                    register_waker(state.tx_waker.borrow(cs), cx.waker());
-                    // The FIFO-empty condition triggers even if the FIFO
-                    // drains between the readiness check and enabling ETBEI.
-                    regs.ier().modify(|w| w.set_etbei(true));
-                    Poll::Pending
-                }
-            })
-        })
-        .await;
+        while !tx_idle_inner(self.regs, self.state) {}
     }
 
     fn read_buffered(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        if let Some(error) = critical_section::with(|cs| Error::take_pending(self.state.rx_errors.borrow(cs))) {
-            return Err(error);
-        }
-        let mut r = unsafe { self.state.rx_buf.reader() };
-        Ok(r.pop(|data| {
-            let n = data.len().min(buf.len());
-            buf[..n].copy_from_slice(&data[..n]);
-            n
-        }))
+        read_buffered_inner(self.state, buf)
     }
+}
+
+fn blocking_write_inner(regs: pac::uart::Uart, buf: &[u8]) {
+    for &b in buf {
+        while !regs.usr().read().tfnf() {}
+        regs.thr().write_value(u32::from(b));
+    }
+}
+
+fn tx_idle_inner(regs: pac::uart::Uart, state: &State) -> bool {
+    if !regs.usr().read().tfe() {
+        return false;
+    }
+    let (temt, waker) = critical_section::with(|cs| state.service_rx(regs, cs));
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+    temt
+}
+
+async fn wait_tx_inner(regs: pac::uart::Uart, state: &State, ready: impl Fn(pac::uart::regs::Usr) -> bool) {
+    let _cleanup = OnDrop::new(|| {
+        let waker = critical_section::with(|cs| {
+            let waker = state.tx_waker.borrow(cs).take();
+            if waker.is_some() {
+                regs.ier().modify(|w| w.set_etbei(false));
+            }
+            waker
+        });
+        drop(waker);
+    });
+    poll_fn(|cx| {
+        critical_section::with(|cs| {
+            if ready(regs.usr().read()) {
+                Poll::Ready(())
+            } else {
+                register_waker(state.tx_waker.borrow(cs), cx.waker());
+                // The FIFO-empty condition triggers even if the FIFO
+                // drains between the readiness check and enabling ETBEI.
+                regs.ier().modify(|w| w.set_etbei(true));
+                Poll::Pending
+            }
+        })
+    })
+    .await;
+}
+
+async fn async_write_inner(regs: pac::uart::Uart, state: &State, buf: &[u8]) -> Result<usize, Error> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    wait_tx_inner(regs, state, |usr| usr.tfnf()).await;
+    let mut n = 0;
+    for &b in buf.iter().take(FIFO_DEPTH) {
+        if !regs.usr().read().tfnf() {
+            break;
+        }
+        regs.thr().write_value(u32::from(b));
+        n += 1;
+    }
+    Ok(n)
+}
+
+async fn async_flush_inner(regs: pac::uart::Uart, state: &State, frame_time_us: u64) -> Result<(), Error> {
+    wait_tx_inner(regs, state, |usr| usr.tfe()).await;
+    // FIFO empty is signaled by the UART interrupt, but the shift register
+    // can still be busy sending the last frame. Only TEMT confirms wire idle.
+    while !tx_idle_inner(regs, state) {
+        embassy_time::Timer::after_micros(frame_time_us).await;
+    }
+    Ok(())
+}
+
+fn read_ready_inner(state: &State) -> bool {
+    critical_section::with(|cs| state.rx_errors.borrow(cs).get() != 0 || !state.rx_buf.is_empty())
+}
+
+fn read_buffered_inner(state: &State, buf: &mut [u8]) -> Result<usize, Error> {
+    if let Some(error) = critical_section::with(|cs| Error::take_pending(state.rx_errors.borrow(cs))) {
+        return Err(error);
+    }
+    let mut r = unsafe { state.rx_buf.reader() };
+    Ok(r.pop(|data| {
+        let n = data.len().min(buf.len());
+        buf[..n].copy_from_slice(&data[..n]);
+        n
+    }))
+}
+
+fn blocking_read_inner(state: &State, buf: &mut [u8]) -> Result<usize, Error> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        let n = read_buffered_inner(state, buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+    }
+}
+
+async fn async_read_inner(state: &State, buf: &mut [u8]) -> Result<usize, Error> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let slot = &state.rx_waker;
+    let _cleanup = OnDrop::new(|| drop(critical_section::with(|cs| slot.borrow(cs).take())));
+    poll_fn(|cx| {
+        critical_section::with(|cs| register_waker(slot.borrow(cs), cx.waker()));
+        match read_buffered_inner(state, buf) {
+            Ok(0) => Poll::Pending,
+            result => Poll::Ready(result),
+        }
+    })
+    .await
+}
+
+fn teardown_instance(regs: pac::uart::Uart, state: &State, irq: crate::interrupt::Interrupt) {
+    use crate::interrupt::InterruptExt;
+    irq.disable();
+    regs.ier().write_value(Default::default());
+    irq.unpend();
+    state.clear_pending();
+    // SAFETY: interrupts are off for this instance and all owned halves are dropped.
+    unsafe { state.rx_buf.deinit() };
 }
 
 impl Drop for BufferedUart<'_> {
     fn drop(&mut self) {
-        use crate::interrupt::InterruptExt;
-        self.irq.disable();
-        self.regs.ier().write_value(Default::default());
-        self.irq.unpend();
-        self.state.clear_pending();
-        // SAFETY: interrupts are off for this instance and we have exclusive access.
-        unsafe { self.state.rx_buf.deinit() };
+        if self.state.release_ref() {
+            teardown_instance(self.regs, self.state, self.irq);
+        }
+    }
+}
+
+/// Transmit half of a split [`BufferedUart`].
+pub struct BufferedUartTx<'d> {
+    regs: pac::uart::Uart,
+    state: &'static State,
+    irq: crate::interrupt::Interrupt,
+    frame_time_us: u64,
+    owned: bool,
+    _p: PhantomData<&'d mut ()>,
+}
+
+impl BufferedUartTx<'_> {
+    /// Writes all of `buf`, waiting for FIFO space.
+    pub fn blocking_write(&mut self, buf: &[u8]) {
+        blocking_write_inner(self.regs, buf);
+    }
+
+    /// Waits until everything written has left the transmitter.
+    pub fn blocking_flush(&mut self) {
+        while !tx_idle_inner(self.regs, self.state) {}
+    }
+}
+
+impl Drop for BufferedUartTx<'_> {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        let waker = critical_section::with(|cs| {
+            self.regs.ier().modify(|w| w.set_etbei(false));
+            self.state.tx_waker.borrow(cs).take()
+        });
+        drop(waker);
+        if self.state.release_ref() {
+            teardown_instance(self.regs, self.state, self.irq);
+        }
+    }
+}
+
+impl embedded_io::ErrorType for BufferedUartTx<'_> {
+    type Error = Error;
+}
+
+impl embedded_io::Write for BufferedUartTx<'_> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        self.blocking_write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        self.blocking_flush();
+        Ok(())
+    }
+}
+
+impl embedded_io_async::Write for BufferedUartTx<'_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        async_write_inner(self.regs, self.state, buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Error> {
+        async_flush_inner(self.regs, self.state, self.frame_time_us).await
+    }
+}
+
+/// Receive half of a split [`BufferedUart`].
+pub struct BufferedUartRx<'d> {
+    regs: pac::uart::Uart,
+    state: &'static State,
+    irq: crate::interrupt::Interrupt,
+    owned: bool,
+    _p: PhantomData<&'d mut ()>,
+}
+
+impl Drop for BufferedUartRx<'_> {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        let waker = critical_section::with(|cs| {
+            self.regs.ier().modify(|w| {
+                w.set_erbfi(false);
+                w.set_elsi(false);
+            });
+            self.state.rx_waker.borrow(cs).take()
+        });
+        drop(waker);
+        if self.state.release_ref() {
+            teardown_instance(self.regs, self.state, self.irq);
+        }
+    }
+}
+
+impl embedded_io::ErrorType for BufferedUartRx<'_> {
+    type Error = Error;
+}
+
+impl embedded_io::ReadReady for BufferedUartRx<'_> {
+    fn read_ready(&mut self) -> Result<bool, Error> {
+        Ok(read_ready_inner(self.state))
+    }
+}
+
+impl embedded_io::Read for BufferedUartRx<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        blocking_read_inner(self.state, buf)
+    }
+}
+
+impl embedded_io_async::Read for BufferedUartRx<'_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        async_read_inner(self.state, buf).await
     }
 }
 
@@ -485,9 +733,7 @@ impl embedded_io::Write for BufferedUart<'_> {
 
 impl embedded_io::ReadReady for BufferedUart<'_> {
     fn read_ready(&mut self) -> Result<bool, Error> {
-        Ok(critical_section::with(|cs| {
-            self.state.rx_errors.borrow(cs).get() != 0 || !self.state.rx_buf.is_empty()
-        }))
+        Ok(read_ready_inner(self.state))
     }
 }
 
@@ -508,19 +754,7 @@ impl embedded_io::Read for BufferedUart<'_> {
 
 impl embedded_io_async::Read for BufferedUart<'_> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let slot = &self.state.rx_waker;
-        let _cleanup = OnDrop::new(|| drop(critical_section::with(|cs| slot.borrow(cs).take())));
-        poll_fn(|cx| {
-            critical_section::with(|cs| register_waker(slot.borrow(cs), cx.waker()));
-            match self.read_buffered(buf) {
-                Ok(0) => Poll::Pending,
-                result => Poll::Ready(result),
-            }
-        })
-        .await
+        async_read_inner(self.state, buf).await
     }
 }
 
@@ -528,31 +762,13 @@ impl embedded_io_async::Write for BufferedUart<'_> {
     /// Waits for FIFO space, then writes a prefix without waiting for more space.
     /// Cancelling a pending `write` does not enqueue any bytes.
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        self.wait_tx(|usr| usr.tfnf()).await;
-        let mut n = 0;
-        for &b in buf.iter().take(FIFO_DEPTH) {
-            if !self.regs.usr().read().tfnf() {
-                break;
-            }
-            self.regs.thr().write_value(u32::from(b));
-            n += 1;
-        }
-        Ok(n)
+        async_write_inner(self.regs, self.state, buf).await
     }
 
     /// Waits until everything written has left the transmitter. Cancelling
     /// `flush` does not interrupt transmission of already queued bytes.
     async fn flush(&mut self) -> Result<(), Error> {
-        self.wait_tx(|usr| usr.tfe()).await;
-        // FIFO empty is signaled by the UART interrupt, but the shift register
-        // can still be busy sending the last frame. Only TEMT confirms wire idle.
-        while !self.tx_idle() {
-            embassy_time::Timer::after_micros(self.frame_time_us).await;
-        }
-        Ok(())
+        async_flush_inner(self.regs, self.state, self.frame_time_us).await
     }
 }
 
@@ -588,5 +804,22 @@ mod tests {
         assert_eq!(frame_time_us(config), 96);
         config.baudrate = 1_000_000;
         assert_eq!(frame_time_us(config), 11);
+    }
+
+    #[test]
+    fn split_refcount_tracks_both_halves() {
+        fn assert_send<T: Send>() {}
+        assert_send::<BufferedUart<'static>>();
+        assert_send::<BufferedUartTx<'static>>();
+        assert_send::<BufferedUartRx<'static>>();
+
+        let state = State::new();
+        state.set_refs(1);
+        assert!(state.release_ref());
+
+        state.set_refs(2);
+        assert!(!state.release_ref());
+        assert!(state.release_ref());
+        assert!(state.release_ref()); // saturates at 0
     }
 }
