@@ -18,6 +18,8 @@
 //! ble.advertise_all(&pdu).unwrap();
 //! ```
 
+pub mod ll;
+
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as TypeInterrupt};
 use crate::interrupt::{InterruptExt, Priority};
 use crate::radio::{TX_POWER_MAX, apply_channel_regs_for, bbll_stop};
