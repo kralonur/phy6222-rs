@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Embassy HAL for the Phyplus PHY6222/PHY6252 (Cortex-M0, BLE/802.15.4)"
+readme = "README.md"
 keywords = ["no-std", "embedded", "embassy", "phy6222", "hal"]
+categories = ["embedded", "hardware-support", "no-std", "asynchronous"]
 
 [lib]
 # Run host tests from the repo root with --manifest-path phy6222-hal/Cargo.toml --lib.
@@ -52,6 +54,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("rt"))'] }
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
 static_cell = "2"
 portable-atomic = { version = "1", features = ["critical-section"] }
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["thumbv6m-none-eabi"]
 
 [profile.release]
 opt-level = "z"

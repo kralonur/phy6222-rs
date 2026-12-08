@@ -51,6 +51,43 @@ pub mod uart;
 pub mod wdt;
 
 pub use cortex_m_rt_macros::entry;
+
+#[cfg(all(test, not(target_arch = "arm")))]
+mod host_cs {
+    extern crate std;
+    use std::cell::RefCell;
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+    std::thread_local! {
+        static GUARD: RefCell<Option<MutexGuard<'static, ()>>> = const { RefCell::new(None) };
+    }
+
+    struct HostCs;
+    critical_section::set_impl!(HostCs);
+
+    unsafe impl critical_section::Impl for HostCs {
+        unsafe fn acquire() -> critical_section::RawRestoreState {
+            GUARD.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_some() {
+                    1
+                } else {
+                    *slot = Some(LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+                    0
+                }
+            })
+        }
+
+        unsafe fn release(nested: critical_section::RawRestoreState) {
+            if nested == 0 {
+                GUARD.with(|cell| {
+                    cell.borrow_mut().take();
+                });
+            }
+        }
+    }
+}
 pub use embassy_hal_internal::{Peri, PeripheralType};
 
 mod _interrupts {

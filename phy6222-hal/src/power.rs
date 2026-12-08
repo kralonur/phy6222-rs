@@ -7,7 +7,7 @@
 //! 32-bit AON scratchpad registers ([`retained_read`] / [`retained_write`])
 //! survive across sleep and warm resets.
 
-use crate::{gpio, pac, rom, rtc};
+use crate::{Peri, gpio, pac, rom, rtc};
 
 const PWROFF_MAGIC: u32 = 0x5a5a_a5a5;
 const PWRSLEEP_MAGIC: u32 = 0xa5a5_5a5a;
@@ -41,7 +41,7 @@ pub struct WakeupPin {
 
 impl WakeupPin {
     /// Creates a wakeup configuration for a GPIO pin.
-    pub fn new(pin: &impl gpio::Pin, polarity: WakeupPolarity) -> Self {
+    pub fn new(pin: Peri<'_, impl gpio::Pin>, polarity: WakeupPolarity) -> Self {
         Self {
             pin: pin.number(),
             polarity,
