@@ -27,7 +27,15 @@ async fn main(_spawner: Spawner) {
         let input = core::array::from_fn(|i| i as u8 * 0x11);
         let ciphertext = aes.encrypt_block(&key, &input);
         let mut copy = [0; 16];
+        dma.fill(0xA5, &mut copy).unwrap();
+        assert_eq!(copy, [0xA5; 16]);
         dma.copy(&ciphertext, &mut copy).unwrap();
+        let mut words = [0u32; 4];
+        dma.fill_u32(0xDEAD_BEEF, &mut words).unwrap();
+        assert_eq!(words, [0xDEAD_BEEF; 4]);
+        let mut words_copy = [0u32; 4];
+        dma.copy_u32(&words, &mut words_copy).unwrap();
+        assert_eq!(words_copy, words);
         assert_eq!(
             copy,
             [

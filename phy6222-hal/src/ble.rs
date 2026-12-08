@@ -18,18 +18,79 @@
 //! ble.advertise_all(&pdu).unwrap();
 //! ```
 
-use crate::interrupt::InterruptExt;
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt as TypeInterrupt};
+use crate::interrupt::{InterruptExt, Priority};
 use crate::radio::{TX_POWER_MAX, apply_channel_regs_for, bbll_stop};
 use crate::rom::*;
 use crate::sys::{self, fine_delta, fine_time};
 use crate::{Peri, pac, peripherals};
+use core::cell::Cell;
+use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::ptr::write_volatile;
+use core::task::{Poll, Waker};
+use critical_section::Mutex;
+use embassy_hal_internal::drop::OnDrop;
 
 const PKT_FMT_BLE1M: u8 = 1;
 const LL_HW_IGN_CRC: u8 = 0x02;
 const LIRQ_MD: u32 = 0x0001;
 const LIRQ_COK: u32 = 0x0400;
+
+struct BleIrqState {
+    status: Mutex<Cell<Option<u32>>>,
+    waker: Mutex<Cell<Option<Waker>>>,
+}
+
+impl BleIrqState {
+    const fn new() -> Self {
+        Self {
+            status: Mutex::new(Cell::new(None)),
+            waker: Mutex::new(Cell::new(None)),
+        }
+    }
+
+    fn clear(&self) {
+        let waker = critical_section::with(|cs| {
+            self.status.borrow(cs).set(None);
+            self.waker.borrow(cs).take()
+        });
+        drop(waker);
+    }
+
+    fn complete(&self, irq: u32) -> Option<Waker> {
+        critical_section::with(|cs| {
+            self.status.borrow(cs).set(Some(irq));
+            self.waker.borrow(cs).take()
+        })
+    }
+}
+
+static BLE_IRQ: BleIrqState = BleIrqState::new();
+
+/// Baseband interrupt handler for async [`BleRadio`]; bind it with
+/// [`crate::bind_interrupts!`] on `BB`.
+pub struct InterruptHandler {
+    _p: (),
+}
+
+impl Handler<crate::interrupt::typelevel::BB> for InterruptHandler {
+    unsafe fn on_interrupt() {
+        let irq = unsafe { ll_hw_get_irq_status() };
+        unsafe {
+            ll_hw_set_irq(0);
+            ll_hw_clr_irq();
+        }
+        if let Some(waker) = BLE_IRQ.complete(irq) {
+            waker.wake();
+        }
+    }
+}
+
+/// Blocking mode marker for [`BleRadio`].
+pub struct Blocking;
+/// Async (interrupt-driven) mode marker for [`BleRadio`].
+pub struct Async;
 
 /// Legacy BLE 4.x advertising data capacity (bytes, excluding the 6-byte address).
 pub const MAX_ADV_DATA_LEN: usize = 31;
@@ -222,6 +283,40 @@ impl AdvPdu {
     }
 }
 
+/// A parsed BLE Advertising Data (AD) structure (`[len, ad_type, data...]`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct AdStructure<'a> {
+    /// 8-bit AD Type (e.g. `0x01` Flags, `0x09` Complete Local Name, `0x16`
+    /// 16-bit Service Data, `0xFF` Manufacturer Specific Data).
+    pub ad_type: u8,
+    /// Value bytes following the AD Type byte.
+    pub data: &'a [u8],
+}
+
+/// Iterator over BLE Advertising Data structures in an [`RxPacket`].
+#[derive(Clone, Copy, Debug)]
+pub struct AdIter<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Iterator for AdIter<'a> {
+    type Item = AdStructure<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let &len_byte = self.rest.first()?;
+        let len = usize::from(len_byte);
+        if len == 0 || 1 + len > self.rest.len() {
+            self.rest = &[];
+            return None;
+        }
+        let ad_type = self.rest[1];
+        let data = &self.rest[2..1 + len];
+        self.rest = &self.rest[1 + len..];
+        Some(AdStructure { ad_type, data })
+    }
+}
+
 /// A received BLE 1M advertising packet.
 #[derive(Clone, Copy)]
 pub struct RxPacket {
@@ -231,6 +326,19 @@ pub struct RxPacket {
     pub rssi_dbm: i16,
     /// Raw frequency offset metric reported by `rf_phy_get_pktFoot`.
     pub freq_offset: u16,
+}
+
+impl core::fmt::Debug for RxPacket {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RxPacket")
+            .field("pdu_type", &self.pdu_type())
+            .field("tx_random", &self.tx_random())
+            .field("addr", &self.addr())
+            .field("len", &self.len)
+            .field("rssi_dbm", &self.rssi_dbm)
+            .field("freq_offset", &self.freq_offset)
+            .finish()
+    }
 }
 
 impl RxPacket {
@@ -263,6 +371,45 @@ impl RxPacket {
     pub fn adv_data(&self) -> &[u8] {
         if self.len > 8 { &self.data[8..self.len] } else { &[] }
     }
+
+    /// Iterates over well-formed AD structures in [`Self::adv_data`].
+    pub fn ad_structures(&self) -> AdIter<'_> {
+        AdIter { rest: self.adv_data() }
+    }
+
+    /// Returns the advertiser's UTF-8 local name, preferring Complete Local
+    /// Name (`0x09`) over Shortened Local Name (`0x08`).
+    pub fn local_name(&self) -> Option<&str> {
+        let mut shortened = None;
+        for ad in self.ad_structures() {
+            if ad.ad_type == 0x09 {
+                if let Ok(name) = core::str::from_utf8(ad.data) {
+                    return Some(name);
+                }
+            } else if ad.ad_type == 0x08 && shortened.is_none() {
+                shortened = core::str::from_utf8(ad.data).ok();
+            }
+        }
+        shortened
+    }
+
+    /// Returns the payload bytes of the first 16-bit Service Data AD structure
+    /// (`0x16`) matching `uuid16` (excluding the 2-byte UUID prefix).
+    pub fn service_data_16(&self, uuid16: u16) -> Option<&[u8]> {
+        let target = uuid16.to_le_bytes();
+        self.ad_structures()
+            .find(|ad| ad.ad_type == 0x16 && ad.data.len() >= 2 && ad.data[..2] == target)
+            .map(|ad| &ad.data[2..])
+    }
+
+    /// Returns the payload bytes of the first Manufacturer Specific Data AD
+    /// structure (`0xFF`) matching `company_id` (excluding the 2-byte ID prefix).
+    pub fn manufacturer_data(&self, company_id: u16) -> Option<&[u8]> {
+        let target = company_id.to_le_bytes();
+        self.ad_structures()
+            .find(|ad| ad.ad_type == 0xFF && ad.data.len() >= 2 && ad.data[..2] == target)
+            .map(|ad| &ad.data[2..])
+    }
 }
 
 /// BLE 1M radio configuration.
@@ -281,14 +428,163 @@ impl Default for Config {
 }
 
 /// BLE 1M PHY advertising transmitter and passive scanner.
-pub struct BleRadio<'d> {
+pub struct BleRadio<'d, M = Blocking> {
     _p: PhantomData<&'d mut ()>,
+    _mode: PhantomData<M>,
     tx_power: u8,
 }
 
-impl<'d> BleRadio<'d> {
-    /// Calibrates the 2.4 GHz radio and configures the baseband for BLE 1M PHY.
-    pub fn new(_radio: Peri<'d, peripherals::RADIO>, config: Config) -> Self {
+impl<'d> BleRadio<'d, Blocking> {
+    /// Calibrates the 2.4 GHz radio and configures the baseband for BLE 1M PHY
+    /// in blocking (polled) mode.
+    pub fn new(radio: Peri<'d, peripherals::RADIO>, config: Config) -> Self {
+        Self::init_inner(radio, config)
+    }
+}
+
+impl<'d> BleRadio<'d, Async> {
+    /// Calibrates the 2.4 GHz radio and configures the baseband for BLE 1M PHY
+    /// with interrupt-driven async TX/RX via `BB` IRQ.
+    pub fn new_async(
+        radio: Peri<'d, peripherals::RADIO>,
+        _irq: impl Binding<crate::interrupt::typelevel::BB, InterruptHandler> + 'd,
+        config: Config,
+    ) -> Self {
+        let this = Self::init_inner(radio, config);
+        BLE_IRQ.clear();
+        crate::interrupt::typelevel::BB::set_priority(Priority::P1);
+        crate::interrupt::typelevel::BB::unpend();
+        unsafe { crate::interrupt::typelevel::BB::enable() };
+        this
+    }
+
+    /// Transmits a BLE advertising PDU on one channel, sleeping until the
+    /// baseband `BB` interrupt signals completion. Cancelling stops the radio.
+    pub async fn advertise_async(&mut self, channel: AdvChannel, pdu: &AdvPdu) -> Result<(), Error> {
+        let wire = pdu.as_bytes();
+        bbll_stop();
+        self.configure_ble1m_base();
+        self.tune(channel);
+        BLE_IRQ.clear();
+
+        let _cleanup = OnDrop::new(|| {
+            bbll_stop();
+            unsafe {
+                ll_hw_set_irq(0);
+                ll_hw_clr_irq();
+            }
+            BLE_IRQ.clear();
+        });
+
+        unsafe {
+            ll_hw_rst_tfifo();
+            ll_hw_write_tfifo(wire.as_ptr(), wire.len() as u16);
+            ll_hw_set_stx();
+            ll_hw_clr_irq();
+            ll_hw_set_irq(LIRQ_MD);
+            ll_hw_trigger();
+        }
+
+        let _irq = wait_bb_irq().await;
+        core::mem::forget(_cleanup);
+        Ok(())
+    }
+
+    /// Transmits `pdu` asynchronously across all three primary advertising
+    /// channels (37, 38, 39) with a short inter-channel gap (~300 µs).
+    pub async fn advertise_all_async(&mut self, pdu: &AdvPdu) -> Result<(), Error> {
+        for (idx, ch) in AdvChannel::ALL.iter().enumerate() {
+            if idx > 0 {
+                sys::delay_us(300);
+            }
+            self.advertise_async(*ch, pdu).await?;
+        }
+        Ok(())
+    }
+
+    /// Listens on one advertising channel for up to `timeout_us` microseconds
+    /// (clamped to `100..=65_000`), sleeping until either a packet arrives or
+    /// the baseband hardware RX timeout expires. Cancelling stops the radio.
+    pub async fn scan_once_async(&mut self, channel: AdvChannel, timeout_us: u32) -> Option<RxPacket> {
+        let win = timeout_us.clamp(100, 65_000);
+        bbll_stop();
+        self.configure_ble1m_base();
+        self.tune(channel);
+        BLE_IRQ.clear();
+
+        let _cleanup = OnDrop::new(|| {
+            bbll_stop();
+            unsafe {
+                ll_hw_set_irq(0);
+                ll_hw_clr_irq();
+            }
+            BLE_IRQ.clear();
+        });
+
+        unsafe {
+            ll_hw_rst_rfifo();
+            pac::LL.rx_timeout_1st().write_value(win);
+            pac::LL.rx_timeout().write_value(win);
+            ll_hw_set_srx();
+            ll_hw_clr_irq();
+            ll_hw_set_irq(LIRQ_MD);
+            ll_hw_trigger();
+        }
+
+        let irq = wait_bb_irq().await;
+        core::mem::forget(_cleanup);
+        if irq & LIRQ_COK == 0 {
+            return None;
+        }
+        read_rx_packet()
+    }
+}
+
+async fn wait_bb_irq() -> u32 {
+    poll_fn(|cx| {
+        critical_section::with(|cs| {
+            if let Some(irq) = BLE_IRQ.status.borrow(cs).take() {
+                Poll::Ready(irq)
+            } else {
+                let slot = BLE_IRQ.waker.borrow(cs);
+                slot.set(Some(match slot.take() {
+                    Some(old) if old.will_wake(cx.waker()) => old,
+                    _ => cx.waker().clone(),
+                }));
+                Poll::Pending
+            }
+        })
+    })
+    .await
+}
+
+fn read_rx_packet() -> Option<RxPacket> {
+    let mut aligned = [0u32; RX_BUF_WORDS];
+    let mut pkt_len = 0u16;
+    let (mut f0, mut f1) = (0u32, 0u32);
+    let words = unsafe { ll_hw_read_rfifo(aligned.as_mut_ptr().cast::<u8>(), &mut pkt_len, &mut f0, &mut f1) };
+    if words == 0 || pkt_len < 2 {
+        return None;
+    }
+
+    let (mut rssi, mut foff, mut cs) = (0u8, 0u16, 0u8);
+    unsafe { rf_phy_get_pktFoot(&mut rssi, &mut foff, &mut cs) };
+
+    let bytes = unsafe { core::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), RX_BUF_WORDS * 4) };
+    let len = usize::from(pkt_len).min(257);
+    let mut data = [0u8; 257];
+    data[..len].copy_from_slice(&bytes[..len]);
+
+    Some(RxPacket {
+        data,
+        len,
+        rssi_dbm: -i16::from(rssi),
+        freq_offset: foff,
+    })
+}
+
+impl<'d, M> BleRadio<'d, M> {
+    fn init_inner(_radio: Peri<'d, peripherals::RADIO>, config: Config) -> Self {
         let tx_power = config.tx_power.min(TX_POWER_MAX);
         crate::interrupt::Interrupt::BB.disable();
 
@@ -309,6 +605,7 @@ impl<'d> BleRadio<'d> {
 
         let mut this = Self {
             _p: PhantomData,
+            _mode: PhantomData,
             tx_power,
         };
         this.configure_ble1m_base();
@@ -412,35 +709,19 @@ impl<'d> BleRadio<'d> {
         if irq & LIRQ_COK == 0 {
             return None;
         }
-
-        let mut aligned = [0u32; RX_BUF_WORDS];
-        let mut pkt_len = 0u16;
-        let (mut f0, mut f1) = (0u32, 0u32);
-        let words = unsafe { ll_hw_read_rfifo(aligned.as_mut_ptr().cast::<u8>(), &mut pkt_len, &mut f0, &mut f1) };
-        if words == 0 || pkt_len < 2 {
-            return None;
-        }
-
-        let (mut rssi, mut foff, mut cs) = (0u8, 0u16, 0u8);
-        unsafe { rf_phy_get_pktFoot(&mut rssi, &mut foff, &mut cs) };
-
-        let bytes = unsafe { core::slice::from_raw_parts(aligned.as_ptr().cast::<u8>(), RX_BUF_WORDS * 4) };
-        let len = usize::from(pkt_len).min(257);
-        let mut data = [0u8; 257];
-        data[..len].copy_from_slice(&bytes[..len]);
-
-        Some(RxPacket {
-            data,
-            len,
-            rssi_dbm: -i16::from(rssi),
-            freq_offset: foff,
-        })
+        read_rx_packet()
     }
 }
 
-impl Drop for BleRadio<'_> {
+impl<M> Drop for BleRadio<'_, M> {
     fn drop(&mut self) {
+        crate::interrupt::Interrupt::BB.disable();
         bbll_stop();
+        unsafe {
+            ll_hw_set_irq(0);
+            ll_hw_clr_irq();
+        }
+        BLE_IRQ.clear();
     }
 }
 
@@ -503,5 +784,74 @@ mod tests {
         assert!(p.tx_random());
         assert_eq!(p.addr(), Some([1, 2, 3, 4, 5, 6]));
         assert_eq!(p.adv_data(), &[2, 0x01, 0x06]);
+    }
+
+    #[test]
+    fn parses_ad_structures_and_helpers_from_adv_pdu() {
+        let addr = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xC1];
+        let mut pdu = AdvPdu::new_nonconn(addr, true);
+        pdu.add_flags(0x06).unwrap();
+        pdu.add_ad(0x08, b"PH").unwrap();
+        pdu.add_name("PHY6222").unwrap();
+        pdu.add_service_data_16(0xFCD2, &[0x40, 0x01, 0x55]).unwrap();
+        pdu.add_manufacturer_data(0x004C, &[0x02, 0x15]).unwrap();
+
+        let wire = pdu.as_bytes();
+        let mut rx = RxPacket {
+            data: [0u8; 257],
+            len: wire.len(),
+            rssi_dbm: -58,
+            freq_offset: 4,
+        };
+        rx.data[..wire.len()].copy_from_slice(wire);
+
+        assert_eq!(rx.ad_structures().count(), 5);
+        assert_eq!(rx.local_name(), Some("PHY6222"));
+        assert_eq!(rx.service_data_16(0xFCD2), Some(&[0x40, 0x01, 0x55][..]));
+        assert_eq!(rx.service_data_16(0x180F), None);
+        assert_eq!(rx.manufacturer_data(0x004C), Some(&[0x02, 0x15][..]));
+        assert_eq!(rx.manufacturer_data(0xFFFF), None);
+    }
+
+    #[test]
+    fn ad_iter_stops_cleanly_on_zero_padding_or_truncation() {
+        // Valid Flags, then zero padding, then trailing junk
+        let mut p = RxPacket {
+            data: [0u8; 257],
+            len: 15,
+            rssi_dbm: -70,
+            freq_offset: 0,
+        };
+        p.data[..15].copy_from_slice(&[0x02, 13, 0, 0, 0, 0, 0, 0, 2, 0x01, 0x06, 0, 2, 0x09, b'X']);
+        let ads: [Option<AdStructure<'_>>; 2] = {
+            let mut it = p.ad_structures();
+            [it.next(), it.next()]
+        };
+        assert_eq!(
+            ads[0],
+            Some(AdStructure {
+                ad_type: 0x01,
+                data: &[0x06]
+            })
+        );
+        assert_eq!(ads[1], None);
+
+        // Truncated AD record (claims len=5 with only 2 bytes left)
+        p.len = 11;
+        p.data[8..11].copy_from_slice(&[5, 0x09, b'A']);
+        assert_eq!(p.ad_structures().next(), None);
+        assert_eq!(p.local_name(), None);
+    }
+
+    #[test]
+    fn ble_irq_state_tracks_completion() {
+        let state = BleIrqState::new();
+        assert!(state.complete(LIRQ_MD | LIRQ_COK).is_none());
+        assert_eq!(
+            critical_section::with(|cs| state.status.borrow(cs).take()),
+            Some(LIRQ_MD | LIRQ_COK)
+        );
+        state.clear();
+        assert_eq!(critical_section::with(|cs| state.status.borrow(cs).get()), None);
     }
 }

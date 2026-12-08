@@ -13,6 +13,7 @@ use phy6222_hal::i2c::{self, I2c};
 use phy6222_hal::pwm::{self, Pwm};
 use phy6222_hal::rng::Rng;
 use phy6222_hal::spi::{self, Spi};
+use phy6222_hal::timer::{self, AsyncTimer};
 use phy6222_hal::wdt::{Timeout, Watchdog};
 use phy6222_hal::{bind_interrupts, peripherals};
 
@@ -20,6 +21,7 @@ bind_interrupts!(struct Irqs {
     ADCC => adc::InterruptHandler;
     I2C0 => i2c::InterruptHandler<peripherals::I2C0>;
     SPI0 => spi::InterruptHandler<peripherals::SPI0>;
+    TIM6 => timer::InterruptHandler;
 });
 
 #[embassy_executor::task]
@@ -57,6 +59,8 @@ async fn main(spawner: Spawner) {
 
     let mut adc = Adc::new(p.ADCC, Irqs);
     let mut vdd = Channel::new_vdd(p.P11);
+    let mut tim6 = AsyncTimer::new(p.TIM6, Irqs);
+    let _ = tim6.delay_us(250).await;
 
     let mut fade = Pwm::new(p.PWM_CH0, p.P0, pwm::Config::with_frequency(1000));
     let mut duty = 0u8;

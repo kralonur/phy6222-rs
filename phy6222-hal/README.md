@@ -14,9 +14,9 @@ are bound at compile time with `bind_interrupts!`.
 | `sys`    | clocks (`16/32/48/64 MHz`, RC/XTAL 32 kHz), reset, delays, factory MAC/cal | 16 MHz + RC32k proven on a smart scale; 32/48/64 MHz & XTAL32k untested |
 | `power`  | `system_off`, `sleep_rtc_reset`, flash deep sleep, reset cause, retained regs | Compile & unit-tested; needs devboard validation |
 | `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
-| `uart`   | `BufferedUart`: static RX ring, line/overflow errors, IRQ RX/TX, `embedded-io(-async)` | Proven live on a smart scale |
+| `uart`   | `BufferedUart` + `split()` (UART0/UART1): static RX ring, IRQ RX/TX, `embedded-io(-async)` | Proven live on a smart scale |
 | `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
-| `ble`    | Raw BLE 1M PHY advertising TX (ch 37/38/39 + `AdvPdu` builder) & passive scan RX | Compile & unit-tested; needs devboard validation |
+| `ble`    | Blocking & async BLE 1M PHY advertising TX (ch 37/38/39 + `AdvPdu`) & passive scan RX + AD parser | Compile & unit-tested; needs devboard validation |
 | `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits | Proven live on a smart scale (NV counters & resumable OTA) |
 | `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
 | `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
@@ -27,8 +27,8 @@ are bound at compile time with `bind_interrupts!`.
 | `spi`    | Blocking and async master, modes 0–3, `embedded-hal(-async)` `SpiBus` | Compile & unit-tested; needs devboard validation |
 | `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` | Compile-checked; needs devboard validation |
 | `adc`    | `Adc`: async/blocking one-shot, six inputs, calibrated mV, VDD | Compile & unit-tested; needs devboard validation |
-| `dma`    | Blocking channel 0 SRAM-to-SRAM byte copy, up to 2047 bytes | Compile & unit-tested; needs devboard validation |
-| `timer`  | Polled TIM6 one-shot and periodic timer, 4 MHz | Compile & unit-tested; needs devboard validation |
+| `dma`    | Blocking channel 0 SRAM byte/word copy & pattern fill (up to 2,047 bytes or 8,188 B as `u32`) | Compile & unit-tested; needs devboard validation |
+| `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | Compile & unit-tested; needs devboard validation |
 
 ## Features
 
@@ -41,7 +41,7 @@ are bound at compile time with `bind_interrupts!`.
 ```sh
 rustup target add thumbv6m-none-eabi
 
-# Build all examples (blinky, peripherals, self_test, ble_beacon):
+# Build all examples (blinky, peripherals, self_test, ble_beacon, sleep_wakeup):
 cd phy6222-hal
 cargo build --release --examples
 
@@ -77,10 +77,11 @@ async fn main(_spawner: Spawner) {
 ```
 
 Examples:
-- [blinky](examples/blinky.rs): GPIO blink + async UART0 echo
+- [blinky](examples/blinky.rs): GPIO blink + split async UART0 TX/RX echo
 - [ble_beacon](examples/ble_beacon.rs): pure-Rust BLE 1M BTHome v2 advertising beacon on channels 37/38/39
-- [peripherals](examples/peripherals.rs): interrupt-driven I²C, SPI, ADC, GPIO, PWM, watchdog, and RNG
-- [self_test](examples/self_test.rs): AES known-answer vector, SRAM DMA copy, and TIM6 alongside Embassy time
+- [sleep_wakeup](examples/sleep_wakeup.rs): battery-powered async BLE 1M sensor with ADC VDD, retained counter, flash deep sleep, and RTC/GPIO wake
+- [peripherals](examples/peripherals.rs): interrupt-driven I²C, SPI, ADC, TIM6 async delay, GPIO, PWM, watchdog, and RNG
+- [self_test](examples/self_test.rs): AES known-answer vector, SRAM DMA copy/fill (byte & u32), and TIM6 alongside Embassy time
 
 ## Driver constraints
 
