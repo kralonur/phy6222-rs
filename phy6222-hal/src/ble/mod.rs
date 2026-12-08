@@ -143,12 +143,16 @@ impl AdvChannel {
 pub enum PduType {
     /// Connectable undirected advertising (`0x00`).
     AdvInd = 0x00,
+    /// Connectable directed advertising (`0x01`).
+    AdvDirectInd = 0x01,
     /// Non-connectable undirected advertising (`0x02`).
     AdvNonconnInd = 0x02,
     /// Scan request (`0x03`).
     ScanReq = 0x03,
     /// Scan response (`0x04`).
     ScanRsp = 0x04,
+    /// Connection indication (`0x05`).
+    ConnectInd = 0x05,
     /// Scannable undirected advertising (`0x06`).
     AdvScanInd = 0x06,
     /// Any other 4-bit PDU type.
@@ -160,9 +164,11 @@ impl PduType {
     pub const fn from_header(hdr0: u8) -> Self {
         match hdr0 & 0x0f {
             0x00 => Self::AdvInd,
+            0x01 => Self::AdvDirectInd,
             0x02 => Self::AdvNonconnInd,
             0x03 => Self::ScanReq,
             0x04 => Self::ScanRsp,
+            0x05 => Self::ConnectInd,
             0x06 => Self::AdvScanInd,
             other => Self::Other(other),
         }
@@ -172,13 +178,38 @@ impl PduType {
     pub const fn raw(self) -> u8 {
         match self {
             Self::AdvInd => 0x00,
+            Self::AdvDirectInd => 0x01,
             Self::AdvNonconnInd => 0x02,
             Self::ScanReq => 0x03,
             Self::ScanRsp => 0x04,
+            Self::ConnectInd => 0x05,
             Self::AdvScanInd => 0x06,
             Self::Other(v) => v & 0x0f,
         }
     }
+}
+
+/// Peer response received immediately after a scannable or connectable
+/// advertisement (within the 150 µs BLE `T_IFS` window).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum AdvEvent {
+    /// No peer request arrived addressed to our advertiser address.
+    None,
+    /// A scanner sent `SCAN_REQ` addressed to us (and `scan_rsp` was sent if supplied).
+    ScanReq {
+        /// Decoded `SCAN_REQ` payload.
+        req: ll::ScanReq,
+        /// Received signal strength in dBm.
+        rssi_dbm: i16,
+    },
+    /// A central sent `CONNECT_IND` addressed to us.
+    ConnectInd {
+        /// Decoded `CONNECT_IND` connection parameters.
+        ind: ll::ConnectInd,
+        /// Received signal strength in dBm.
+        rssi_dbm: i16,
+    },
 }
 
 /// BLE advertising builder or radio error.
@@ -205,6 +236,23 @@ impl AdvPdu {
     /// `true` for a static random address (sets `TxAdd = 1`).
     pub fn new_nonconn(addr: [u8; 6], random_addr: bool) -> Self {
         Self::new(PduType::AdvNonconnInd, addr, random_addr)
+    }
+
+    /// Creates an empty `ADV_SCAN_IND` (scannable undirected) PDU.
+    pub fn new_scannable(addr: [u8; 6], random_addr: bool) -> Self {
+        Self::new(PduType::AdvScanInd, addr, random_addr)
+    }
+
+    /// Creates an empty `SCAN_RSP` PDU.
+    pub fn new_scan_rsp(addr: [u8; 6], random_addr: bool) -> Self {
+        Self::new(PduType::ScanRsp, addr, random_addr)
+    }
+
+    /// Returns the 6-byte advertiser address stored in this PDU (LSB first).
+    pub fn addr(&self) -> [u8; 6] {
+        let mut a = [0u8; 6];
+        a.copy_from_slice(&self.buf[2..8]);
+        a
     }
 
     /// Creates an empty advertising PDU of any [`PduType`].
@@ -504,6 +552,61 @@ impl<'d> BleRadio<'d, Async> {
         Ok(())
     }
 
+    /// Transmits `adv` on `channel` using hardware TX→RX turnaround (`T_IFS` =
+    /// 150 µs) and listens asynchronously for a peer `SCAN_REQ` or `CONNECT_IND`.
+    ///
+    /// If a matching `SCAN_REQ` arrives and `scan_rsp` is provided, immediately
+    /// transmits `scan_rsp` before returning [`AdvEvent::ScanReq`].
+    pub async fn advertise_scannable_async(
+        &mut self,
+        channel: AdvChannel,
+        adv: &AdvPdu,
+        scan_rsp: Option<&AdvPdu>,
+    ) -> Result<AdvEvent, Error> {
+        let wire = adv.as_bytes();
+        bbll_stop();
+        self.configure_ble1m_base();
+        self.tune(channel);
+        BLE_IRQ.clear();
+
+        let _cleanup = OnDrop::new(|| {
+            bbll_stop();
+            unsafe {
+                ll_hw_set_irq(0);
+                ll_hw_clr_irq();
+            }
+            BLE_IRQ.clear();
+        });
+
+        unsafe {
+            ll_hw_rst_tfifo();
+            ll_hw_rst_rfifo();
+            ll_hw_write_tfifo(wire.as_ptr(), wire.len() as u16);
+            pac::LL.rx_timeout_1st().write_value(450);
+            pac::LL.rx_timeout().write_value(450);
+            ll_hw_set_trx();
+            ll_hw_clr_irq();
+            ll_hw_set_irq(LIRQ_MD);
+            ll_hw_trigger();
+        }
+
+        let irq = wait_bb_irq().await;
+        core::mem::forget(_cleanup);
+        if irq & LIRQ_COK == 0 {
+            return Ok(AdvEvent::None);
+        }
+        let Some(pkt) = read_rx_packet() else {
+            return Ok(AdvEvent::None);
+        };
+        let ev = decode_adv_event(&pkt, adv.addr());
+        if matches!(ev, AdvEvent::ScanReq { .. })
+            && let Some(rsp) = scan_rsp
+        {
+            self.advertise_async(channel, rsp).await?;
+        }
+        Ok(ev)
+    }
+
     /// Listens on one advertising channel for up to `timeout_us` microseconds
     /// (clamped to `100..=65_000`), sleeping until either a packet arrives or
     /// the baseband hardware RX timeout expires. Cancelling stops the radio.
@@ -678,6 +781,61 @@ impl<'d, M> BleRadio<'d, M> {
         Ok(())
     }
 
+    /// Transmits `adv` on `channel` using hardware TX→RX turnaround (`T_IFS` =
+    /// 150 µs) and listens for a peer `SCAN_REQ` or `CONNECT_IND`.
+    ///
+    /// If a matching `SCAN_REQ` arrives and `scan_rsp` is provided, transmits
+    /// `scan_rsp` before returning [`AdvEvent::ScanReq`].
+    pub fn advertise_scannable(
+        &mut self,
+        channel: AdvChannel,
+        adv: &AdvPdu,
+        scan_rsp: Option<&AdvPdu>,
+    ) -> Result<AdvEvent, Error> {
+        let wire = adv.as_bytes();
+        bbll_stop();
+        self.configure_ble1m_base();
+        self.tune(channel);
+
+        unsafe {
+            ll_hw_rst_tfifo();
+            ll_hw_rst_rfifo();
+            ll_hw_write_tfifo(wire.as_ptr(), wire.len() as u16);
+            pac::LL.rx_timeout_1st().write_value(450);
+            pac::LL.rx_timeout().write_value(450);
+            ll_hw_set_trx();
+            ll_hw_clr_irq();
+            ll_hw_trigger();
+        }
+
+        let t0 = fine_time();
+        let irq = loop {
+            let st = unsafe { ll_hw_get_irq_status() };
+            if st & LIRQ_MD != 0 {
+                break st;
+            }
+            if fine_delta(fine_time(), t0) > 6_000 {
+                bbll_stop();
+                return Err(Error::TxTimeout);
+            }
+        };
+        unsafe { ll_hw_clr_irq() };
+
+        if irq & LIRQ_COK == 0 {
+            return Ok(AdvEvent::None);
+        }
+        let Some(pkt) = read_rx_packet() else {
+            return Ok(AdvEvent::None);
+        };
+        let ev = decode_adv_event(&pkt, adv.addr());
+        if matches!(ev, AdvEvent::ScanReq { .. })
+            && let Some(rsp) = scan_rsp
+        {
+            self.advertise(channel, rsp)?;
+        }
+        Ok(ev)
+    }
+
     /// Listens on one advertising channel for up to `timeout_us` microseconds
     /// (clamped to `100..=65_000`) and returns the first valid-CRC packet received.
     pub fn scan_once(&mut self, channel: AdvChannel, timeout_us: u32) -> Option<RxPacket> {
@@ -713,6 +871,26 @@ impl<'d, M> BleRadio<'d, M> {
         }
         read_rx_packet()
     }
+}
+
+fn decode_adv_event(pkt: &RxPacket, our_addr: [u8; 6]) -> AdvEvent {
+    if let Ok(req) = ll::ScanReq::parse(pkt.raw())
+        && req.adv_addr == our_addr
+    {
+        return AdvEvent::ScanReq {
+            req,
+            rssi_dbm: pkt.rssi_dbm,
+        };
+    }
+    if let Ok(ind) = ll::ConnectInd::parse(pkt.raw())
+        && ind.adv_addr == our_addr
+    {
+        return AdvEvent::ConnectInd {
+            ind,
+            rssi_dbm: pkt.rssi_dbm,
+        };
+    }
+    AdvEvent::None
 }
 
 impl<M> Drop for BleRadio<'_, M> {
@@ -855,5 +1033,30 @@ mod tests {
         );
         state.clear();
         assert_eq!(critical_section::with(|cs| state.status.borrow(cs).get()), None);
+    }
+
+    #[test]
+    fn decodes_matching_scan_req_and_ignores_other_advertisers() {
+        let our_addr = [0x11, 0x22, 0x33, 0x44, 0x55, 0xC6];
+        let req = ll::ScanReq {
+            scan_addr: [9, 8, 7, 6, 5, 4],
+            scan_random: true,
+            adv_addr: our_addr,
+            adv_random: true,
+        };
+        let wire = req.encode();
+        let mut pkt = RxPacket {
+            data: [0u8; 257],
+            len: wire.len(),
+            rssi_dbm: -55,
+            freq_offset: 0,
+        };
+        pkt.data[..wire.len()].copy_from_slice(&wire);
+
+        assert_eq!(
+            decode_adv_event(&pkt, our_addr),
+            AdvEvent::ScanReq { req, rssi_dbm: -55 }
+        );
+        assert_eq!(decode_adv_event(&pkt, [0; 6]), AdvEvent::None);
     }
 }

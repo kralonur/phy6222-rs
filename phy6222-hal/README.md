@@ -16,7 +16,7 @@ are bound at compile time with `bind_interrupts!`.
 | `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
 | `uart`   | `BufferedUart` + `split()` (UART0/UART1): static RX ring, IRQ RX/TX, `embedded-io(-async)` | Proven live on a smart scale |
 | `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
-| `ble`    | Blocking & async BLE 1M PHY advertising TX (ch 37/38/39 + `AdvPdu`) & passive scan RX + AD parser | Compile & unit-tested; needs devboard validation |
+| `ble`    | Blocking & async BLE 1M PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control state machine) | Compile & unit-tested; needs devboard validation |
 | `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits | Proven live on a smart scale (NV counters & resumable OTA) |
 | `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
 | `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
@@ -29,6 +29,8 @@ are bound at compile time with `bind_interrupts!`.
 | `adc`    | `Adc`: async/blocking one-shot, six inputs, calibrated mV, VDD | Compile & unit-tested; needs devboard validation |
 | `dma`    | Blocking channel 0 SRAM byte/word copy & pattern fill (up to 2,047 bytes or 8,188 B as `u32`) | Compile & unit-tested; needs devboard validation |
 | `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | Compile & unit-tested; needs devboard validation |
+| `qdec`   | Hardware quadrature decoder (X/Y/Z axes, 1×/2×/4×, optional index), polled & async | Compile & unit-tested; needs devboard validation |
+| `kscan`  | Hardware key matrix scanner (up to 11×12, compile-time row/col pins, ghost filter), polled & async | Compile & unit-tested; needs devboard validation |
 
 ## Features
 
@@ -82,6 +84,7 @@ Examples:
 - [sleep_wakeup](examples/sleep_wakeup.rs): battery-powered async BLE 1M sensor with ADC VDD, retained counter, flash deep sleep, and RTC/GPIO wake
 - [peripherals](examples/peripherals.rs): interrupt-driven I²C, SPI, ADC, TIM6 async delay, GPIO, PWM, watchdog, and RNG
 - [self_test](examples/self_test.rs): AES known-answer vector, SRAM DMA copy/fill (byte & u32), and TIM6 alongside Embassy time
+- [input_hid](examples/input_hid.rs): async KSCAN key matrix + QDEC rotary encoder + scannable BLE 1M advertising (`SCAN_REQ`/`SCAN_RSP`)
 
 ## Driver constraints
 
@@ -115,9 +118,9 @@ one-hot encoded MAC at `0x900` (all optional).
 
 ## Not yet covered
 
-- Full BLE connections / GATT controller (only raw BLE 1M advertising TX & passive scan RX).
+- Full BLE GATT connections / `trouble-host` HCI bridge (`ble::ll` provides the spec-verified CSA #1/#2, PDU codecs, and connection state machine; real-time connection-event radio scheduling is next).
 - SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
-- Peripheral/async DMA, QDEC, KeyScan, voice/DMIC, I²C/SPI slave, XIP flash execution.
+- Peripheral/async DMA, voice/DMIC, I²C/SPI slave, XIP flash execution.
 
 ## License
 
