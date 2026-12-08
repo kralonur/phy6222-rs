@@ -3,29 +3,57 @@
 [Embassy](https://embassy.dev) HAL for the Phyplus PHY6222/PHY6252
 (Cortex-M0, 2.4 GHz BLE/802.15.4). Pure Rust on
 [`phy6222-pac`](../phy6222-pac) and the chip's mask ROM; no vendor C SDK.
+Builds on **stable Rust** (`thumbv6m-none-eabi`).
 
-Structured like `embassy-nrf` and `embassy-rp`: `init` returns the peripheral
-singletons, drivers take them as `Peri<'d, T>`, and interrupts are bound at
-compile time with `bind_interrupts!`.
+Structured like `embassy-nrf` and `embassy-rp`: `init` returns the
+peripheral singletons, drivers take them as `Peri<'d, T>`, and interrupts
+are bound at compile time with `bind_interrupts!`.
 
-| Module   | Driver |
-|----------|--------|
-| `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*` edges/levels; `embedded-hal(-async)` |
-| `uart`   | `BufferedUart`: static RX ring, line/overflow errors, interrupt-driven RX and TX, `embedded-io(-async)` |
-| `i2c`    | Blocking and async master, 100/400 kHz, repeated START, `embedded-hal(-async)` |
-| `spi`    | Blocking and async master, modes 0–3, `embedded-hal(-async)` `SpiBus` |
-| `aes`    | Hardware AES-128 single-block encryption, not an authenticated message mode |
-| `dma`    | Blocking channel 0 SRAM-to-SRAM byte copy, up to 2047 bytes |
-| `timer`  | Polled TIM6 one-shot and periodic timer, 4 MHz |
-| `rtc`    | Read-only 24-bit RTC counter and wrap-safe elapsed ticks |
-| `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` |
-| `adc`    | `Adc`: async one-shot, six inputs, factory-calibrated millivolts, VDD measurement |
-| `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 |
-| `wdt`    | `Watchdog`: 2-256 s, reset mode |
-| `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits |
-| `radio`  | `Radio`: IEEE 802.15.4 with Imm-ACK from the interrupt, CSMA, Frame Pending |
-| `sys`    | reset, delays, boot info, factory MAC, crystal trim and ADC calibration |
-| time     | `embassy-time` driver (feature `time-driver`, default): RTC clock, TIMER5 alarm |
+| Module   | Driver | Hardware status |
+|----------|--------|-----------------|
+| `sys`    | clocks (`16/32/48/64 MHz`, RC/XTAL 32 kHz), reset, delays, factory MAC/cal | 16 MHz + RC32k proven on a smart scale; 32/48/64 MHz & XTAL32k untested |
+| `power`  | `system_off`, `sleep_rtc_reset`, flash deep sleep, reset cause, retained regs | Compile & unit-tested; needs devboard validation |
+| `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
+| `uart`   | `BufferedUart`: static RX ring, line/overflow errors, IRQ RX/TX, `embedded-io(-async)` | Proven live on a smart scale |
+| `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
+| `ble`    | Raw BLE 1M PHY advertising TX (ch 37/38/39 + `AdvPdu` builder) & passive scan RX | Compile & unit-tested; needs devboard validation |
+| `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits | Proven live on a smart scale (NV counters & resumable OTA) |
+| `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
+| `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
+| `wdt`    | `Watchdog`: 2–256 s, reset mode | Proven live on a smart scale |
+| `rtc`    | Read-only 24-bit RTC counter and wrap-safe elapsed ticks | Proven live on a smart scale |
+| time     | `embassy-time` driver (feature `time-driver`, default): RTC clock, TIMER5 alarm | Proven live on a smart scale |
+| `i2c`    | Blocking and async master, 100/400 kHz, repeated START, `embedded-hal(-async)` | Compile & unit-tested; needs devboard validation |
+| `spi`    | Blocking and async master, modes 0–3, `embedded-hal(-async)` `SpiBus` | Compile & unit-tested; needs devboard validation |
+| `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` | Compile-checked; needs devboard validation |
+| `adc`    | `Adc`: async/blocking one-shot, six inputs, calibrated mV, VDD | Compile & unit-tested; needs devboard validation |
+| `dma`    | Blocking channel 0 SRAM-to-SRAM byte copy, up to 2047 bytes | Compile & unit-tested; needs devboard validation |
+| `timer`  | Polled TIM6 one-shot and periodic timer, 4 MHz | Compile & unit-tested; needs devboard validation |
+
+## Features
+
+- `time-driver` *(default)*: `embassy-time` driver using RTC + TIMER5.
+- `defmt`: `defmt::Format` derives on HAL errors, configs, and Embassy dependencies.
+- `rom-boot`: prepends a Cortex-M `[initial_sp, reset_entry]` vector header at `0x1FFF1838` so the stock PHY6222 mask ROM can boot the image directly from flash without a custom second-stage bootloader.
+
+## Quickstart (Stable Rust)
+
+```sh
+rustup target add thumbv6m-none-eabi
+
+# Build all examples (blinky, peripherals, self_test, ble_beacon):
+cd phy6222-hal
+cargo build --release --examples
+
+# Build & pack a standalone ROM-bootable image for any bare PHY6222/PHY6252 board:
+cargo build --release --example ble_beacon --features rom-boot
+python3 tools/phy6222_flash.py pack \
+    target/thumbv6m-none-eabi/release/examples/ble_beacon -o ble_beacon.hex
+
+# Or flash directly over UART (requires pyserial):
+python3 tools/phy6222_flash.py flash \
+    target/thumbv6m-none-eabi/release/examples/ble_beacon --port /dev/ttyUSB0 --reset
+```
 
 ## Example
 
@@ -36,7 +64,10 @@ bind_interrupts!(struct Irqs {
 
 #[embassy_executor::main(entry = "phy6222_hal::entry")]
 async fn main(_spawner: Spawner) {
-    let p = phy6222_hal::init(Default::default());
+    let mut cfg = phy6222_hal::config::Config::default();
+    cfg.sys_clk = phy6222_hal::config::SysClk::Xtal16M;
+    let p = phy6222_hal::init(cfg);
+
     let mut led = Output::new(p.P0, Level::Low);
     loop {
         led.toggle();
@@ -45,18 +76,11 @@ async fn main(_spawner: Spawner) {
 }
 ```
 
-Examples: [blinky](examples/blinky.rs) (GPIO and async UART echo),
-[peripherals](examples/peripherals.rs) (interrupt-driven I²C, SPI and ADC,
-GPIO, PWM, watchdog and RNG), [self_test](examples/self_test.rs) (AES known-answer
-vector, SRAM DMA copy and TIM6 alongside Embassy time). Check the pin assignments
-first: the VDD example drives P11 high and requires an unloaded pin.
-
-```sh
-# From phy6222-hal, with nightly and rust-src installed:
-cargo +nightly build --locked --release --examples
-# From the repository root, with clippy, rustfmt and llvm-tools-preview too:
-bash tools/check-rust.sh
-```
+Examples:
+- [blinky](examples/blinky.rs): GPIO blink + async UART0 echo
+- [ble_beacon](examples/ble_beacon.rs): pure-Rust BLE 1M BTHome v2 advertising beacon on channels 37/38/39
+- [peripherals](examples/peripherals.rs): interrupt-driven I²C, SPI, ADC, GPIO, PWM, watchdog, and RNG
+- [self_test](examples/self_test.rs): AES known-answer vector, SRAM DMA copy, and TIM6 alongside Embassy time
 
 ## Driver constraints
 
@@ -73,9 +97,11 @@ bash tools/check-rust.sh
 
 ## Memory layout
 
-The image runs entirely from SRAM (`link.x`). A second-stage bootloader
-copies it to `0x1FFF1838` and jumps to `_app_start` with boot info in `r0`
-(`sys::boot_info()`). Applications link with `-Tlink.x`.
+The image runs entirely from SRAM (`link.x`, `0x1FFF1838..0x20000000`). With
+`--features rom-boot`, `_rom_vectors` places `[_app_stack_top, _app_start]`
+at `0x1FFF1838` for stock mask ROM flash boot via `tools/phy6222_flash.py`.
+Without `rom-boot`, a second-stage bootloader copies the image to `0x1FFF1838`
+and jumps directly to `_app_start` with boot info in `r0` (`sys::boot_info()`).
 
 The mask ROM owns the vector table and dispatches interrupts through a RAM
 jump table at `0x1FFF0000`. `init` fills that table from the PAC's
@@ -86,15 +112,11 @@ chip. The HAL owns `GPIO` (pin wakers) and `TIM5` (time driver).
 Factory data: ADC calibration at flash `0x1000`, crystal trim at `0x1E0C`,
 one-hot encoded MAC at `0x900` (all optional).
 
-## Status
+## Not yet covered
 
-- Clocks: 16 MHz crystal (DCDC on), 32 kHz RC for the RTC. Sleep is not
-  supported yet: the executor idles with `WFI`.
-- The radio supports 802.15.4 only (no BLE).
-- Startup, interrupts, timekeeping, flash and radio ran on the smart scale **before**
-  the HAL refactor. The current drivers and examples still need on-device validation.
-- Not covered: peripheral/async DMA, RTC alarm API, QDEC and key scanner HALs,
-  voice input, I²C/SPI slave, deep sleep and configurable system clocks.
+- Full BLE connections / GATT controller (only raw BLE 1M advertising TX & passive scan RX).
+- SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
+- Peripheral/async DMA, QDEC, KeyScan, voice/DMIC, I²C/SPI slave, XIP flash execution.
 
 ## License
 

@@ -59,6 +59,7 @@ macro_rules! stats {
     ($($(#[$doc:meta])* $name:ident,)*) => {
         /// Radio counters since [`Radio::new`], from [`Radio::stats`].
         #[derive(Clone, Copy, Debug, Default)]
+        #[cfg_attr(feature = "defmt", derive(defmt::Format))]
         #[non_exhaustive]
         pub struct Stats {
             $($(#[$doc])* pub $name: u32,)*
@@ -300,7 +301,7 @@ fn ch154_to_rfchn(ch: u8) -> u8 {
     (ch.clamp(11, 26) - 11) * 5 + 5
 }
 
-fn bbll_stop() {
+pub(crate) fn bbll_stop() {
     pac::PCR.sw_reset2().modify(|w| w.set_bbll(false));
     pac::BB.tx_ctrl().write_value(0x140);
     pac::BB.pll_ctrl().write_value(0x0e);
@@ -309,7 +310,10 @@ fn bbll_stop() {
 }
 
 fn apply_channel_regs() {
-    let chn = RF_CHN.load(Relaxed);
+    apply_channel_regs_for(RF_CHN.load(Relaxed));
+}
+
+pub(crate) fn apply_channel_regs_for(chn: u8) {
     if chn & 0x0F == 0 {
         // 16 MHz harmonic: plain channel, spur notch on
         pac::BB.rf_chn().write(|w| w.set_chn(chn));
@@ -328,8 +332,7 @@ fn apply_channel_regs() {
             w.set_foff(1, f);
         });
     }
-    let chn = u32::from(RF_CHN.load(Relaxed));
-    let idx = chn.clamp(2, 80);
+    let idx = u32::from(chn).clamp(2, 80);
     let (tp0, tp1) = unsafe {
         (
             i32::from(read_volatile(&raw const g_rfPhyTpCal0)),
@@ -685,6 +688,7 @@ fn tx(mpdu: &[u8], ack_req: bool) -> i32 {
 /// Radio configuration.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
     /// IEEE 802.15.4 channel, 11..=26 (clamped).
     pub channel: u8,
@@ -703,6 +707,7 @@ impl Default for Config {
 
 /// Acknowledgement of a transmitted frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Ack {
     /// No ACK was requested.
     None,
@@ -714,6 +719,7 @@ pub enum Ack {
 
 /// Transmit error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum TxError {
     /// The MPDU is not 3..=125 bytes.
     InvalidLength,

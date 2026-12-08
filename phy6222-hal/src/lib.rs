@@ -31,6 +31,7 @@ pub use phy6222_pac as pac;
 
 pub mod adc;
 pub mod aes;
+pub mod ble;
 pub mod dma;
 pub mod flash;
 pub mod gpio;
