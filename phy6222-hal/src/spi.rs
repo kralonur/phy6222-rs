@@ -38,7 +38,7 @@ pub(crate) type IrqWaker = critical_section::Mutex<Cell<Option<Waker>>>;
 
 /// SPI configuration.
 #[non_exhaustive]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// SCK frequency in Hz; rounded to `pclk / even divider`, max `pclk / 2`.
     pub frequency: u32,
