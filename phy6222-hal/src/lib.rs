@@ -36,6 +36,7 @@ pub mod dma;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
+pub mod kscan;
 pub mod power;
 pub mod pwm;
 pub mod qdec;
@@ -120,6 +121,7 @@ embassy_hal_internal::peripherals! {
     PWM_CH4,
     PWM_CH5,
     ADCC,
+    KSCAN,
     QDEC,
     WDT,
     RNG,
