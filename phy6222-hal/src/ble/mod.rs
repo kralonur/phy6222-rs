@@ -19,6 +19,8 @@
 //! ```
 
 pub mod conn;
+#[cfg(feature = "ble-hci")]
+pub mod hci;
 pub mod ll;
 
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as TypeInterrupt};

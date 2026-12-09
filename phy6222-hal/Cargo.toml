@@ -20,6 +20,7 @@ time-driver = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils"]
 ## Enable `defmt::Format` implementations on HAL types and Embassy dependencies.
 defmt = [
     "dep:defmt",
+    "bt-hci?/defmt",
     "embassy-hal-internal/defmt",
     "embassy-sync/defmt",
     "embassy-time/defmt",
@@ -33,9 +34,13 @@ rom-boot = []
 ## flash/power `.ramfunc` routines, `.data`, `.bss`, and the stack in SRAM.
 ## Implies `rom-boot`.
 xip = ["rom-boot"]
+## Expose a pure-Rust `bt-hci` `Transport` (`ble::hci`) compatible with
+## `bt_hci::controller::ExternalController` and `trouble-host`.
+ble-hci = ["dep:bt-hci", "time-driver"]
 
 [dependencies]
 phy6222-pac = { path = "../phy6222-pac", features = ["rt"] }
+bt-hci = { version = "0.10", default-features = false, optional = true }
 defmt = { version = "1", optional = true }
 embassy-hal-internal = { version = "0.5", features = ["cortex-m", "prio-bits-2"] }
 embassy-sync = "0.9"
