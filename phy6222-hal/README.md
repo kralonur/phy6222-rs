@@ -16,7 +16,7 @@ are bound at compile time with `bind_interrupts!`.
 | `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
 | `uart`   | `BufferedUart` + `split()` (UART0/UART1): static RX ring, IRQ RX/TX, `embedded-io(-async)` | Proven live on a smart scale |
 | `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
-| `ble`    | Blocking & async BLE 1M PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control state machine) | Compile & unit-tested; needs devboard validation |
+| `ble`    | Blocking & async BLE 1M PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control), hardware `RTLP` peripheral connection engine (`ble::conn`), and `bt-hci` `Transport` bridge (`ble::hci` for `trouble-host`) | Compile & unit-tested; needs devboard validation |
 | `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits | Proven live on a smart scale (NV counters & resumable OTA) |
 | `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
 | `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
@@ -37,6 +37,8 @@ are bound at compile time with `bind_interrupts!`.
 - `time-driver` *(default)*: `embassy-time` driver using RTC + TIMER5.
 - `defmt`: `defmt::Format` derives on HAL errors, configs, and Embassy dependencies.
 - `rom-boot`: prepends a Cortex-M `[initial_sp, reset_entry]` vector header at `0x1FFF1838` so the stock PHY6222 mask ROM can boot the image directly from flash without a custom second-stage bootloader.
+- `xip`: executes `.text` and `.rodata` directly from the 512 KB SPI NOR flash via the hardware XIP cache (`0x11010100..0x1107F000`, ~443 KB), while keeping startup, flash/power `.ramfunc` routines, `.data`, `.bss`, and the stack in SRAM (implies `rom-boot`).
+- `ble-hci`: enables `ble::hci` (`PhyHciState`, `PhyHciTransport`, `PhyHciRunner`) implementing `bt_hci::transport::Transport` for `bt_hci::controller::ExternalController` and `trouble-host`.
 
 ## Quickstart (Stable Rust)
 
@@ -51,6 +53,11 @@ cargo build --release --examples
 cargo build --release --example ble_beacon --features rom-boot
 python3 tools/phy6222_flash.py pack \
     target/thumbv6m-none-eabi/release/examples/ble_beacon -o ble_beacon.hex
+
+# Build & pack a standalone XIP + bt-hci BLE peripheral image (~443 KB code space):
+cargo build --release --example ble_peripheral --features ble-hci,xip
+python3 tools/phy6222_flash.py pack \
+    target/thumbv6m-none-eabi/release/examples/ble_peripheral -o ble_peripheral_xip.hex
 
 # Or flash directly over UART (requires pyserial):
 python3 tools/phy6222_flash.py flash \
@@ -85,6 +92,7 @@ Examples:
 - [peripherals](examples/peripherals.rs): interrupt-driven I²C, SPI, ADC, TIM6 async delay, GPIO, PWM, watchdog, and RNG
 - [self_test](examples/self_test.rs): AES known-answer vector, SRAM DMA copy/fill (byte & u32), and TIM6 alongside Embassy time
 - [input_hid](examples/input_hid.rs): async KSCAN key matrix + QDEC rotary encoder + scannable BLE 1M advertising (`SCAN_REQ`/`SCAN_RSP`)
+- [ble_peripheral](examples/ble_peripheral.rs): connectable BLE 1M peripheral (`ADV_IND` + `PeripheralConn` hardware `RTLP` loop; with `--features ble-hci,xip`, full `bt-hci` `ExternalController` running from XIP flash)
 
 ## Driver constraints
 
@@ -101,11 +109,15 @@ Examples:
 
 ## Memory layout
 
-The image runs entirely from SRAM (`link.x`, `0x1FFF1838..0x20000000`). With
-`--features rom-boot`, `_rom_vectors` places `[_app_stack_top, _app_start]`
-at `0x1FFF1838` for stock mask ROM flash boot via `tools/phy6222_flash.py`.
-Without `rom-boot`, a second-stage bootloader copies the image to `0x1FFF1838`
-and jumps directly to `_app_start` with boot info in `r0` (`sys::boot_info()`).
+By default (`ld/link_sram.x`), the image runs entirely from SRAM
+(`0x1FFF1838..0x20000000`). With `--features rom-boot`, `_rom_vectors` places
+`[_app_stack_top, _app_start]` at `0x1FFF1838` for stock mask ROM flash boot via
+`tools/phy6222_flash.py`. With `--features xip` (`ld/link_xip.x`, implies
+`rom-boot`), `.text` and `.rodata` execute directly from the hardware XIP cache
+at `0x11010100..0x1107F000` (~443 KB) while startup, flash/power `.ramfunc`
+routines, `.data`, `.bss`, and the stack stay in SRAM. Without `rom-boot`, a
+second-stage bootloader copies the SRAM image to `0x1FFF1838` and jumps directly
+to `_app_start` with boot info in `r0` (`sys::boot_info()`).
 
 The mask ROM owns the vector table and dispatches interrupts through a RAM
 jump table at `0x1FFF0000`. `init` fills that table from the PAC's
@@ -118,9 +130,9 @@ one-hot encoded MAC at `0x900` (all optional).
 
 ## Not yet covered
 
-- Full BLE GATT connections / `trouble-host` HCI bridge (`ble::ll` provides the spec-verified CSA #1/#2, PDU codecs, and connection state machine; real-time connection-event radio scheduling is next).
+- BLE 2M / Coded PHY (S=2/S=8) and Link Layer AES-CCM encryption (`LL_ENC_REQ`/`LL_START_ENC_REQ`).
 - SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
-- Peripheral/async DMA, voice/DMIC, I²C/SPI slave, XIP flash execution.
+- Peripheral/async DMA, voice/DMIC, I²C/SPI slave.
 
 ## License
 
