@@ -127,14 +127,18 @@ pub fn retained_write(slot: RetainedSlot, value: u32) {
 
 /// Puts the internal SPI NOR flash into deep power-down mode.
 ///
-/// Safe because `phy6222-hal` executes from SRAM. Call [`flash_wake`] before
-/// reading or writing flash again.
+/// Safe when executing from SRAM (`link.x`). Do **not** call while executing
+/// code from XIP flash (`--features xip`), except immediately before entering
+/// sleep from `.ramfunc`. Call [`flash_wake`] before reading or writing flash
+/// again.
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 pub fn flash_deep_sleep() {
     unsafe { rom::spif_set_deep_sleep() };
 }
 
 /// Releases the internal SPI NOR flash from deep power-down mode and waits for
 /// it to stabilize (~250 µs via the RTC).
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 pub fn flash_wake() {
     unsafe {
         rom::spif_release_deep_sleep();
@@ -147,6 +151,7 @@ pub fn flash_wake() {
 /// Only the listed `wakeup_pins` (or a power cycle / reset) can wake the SoC.
 /// Wakeup triggers a clean reboot with [`reset_reason`] returning
 /// [`ResetReason::SystemOffWake`].
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 pub fn system_off(wakeup_pins: &[WakeupPin]) -> ! {
     cortex_m::interrupt::disable();
     pac::AON.pmctl2_0().modify(|w| w.set_sw_clk32k(false));
@@ -182,6 +187,7 @@ pub(crate) const fn rtc_wake_target(now: u32, ticks: u32) -> u32 {
 ///
 /// `rtc_ticks` is clamped to `2..=0x00ff_fffe`. Use [`retained_write`] before
 /// sleeping if you need small state to survive the reset.
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 pub fn sleep_rtc_reset(rtc_ticks: u32, wakeup_pins: &[WakeupPin]) -> ! {
     cortex_m::interrupt::disable();
     pac::AON.pmctl2_0().modify(|w| w.set_sw_clk32k(false));

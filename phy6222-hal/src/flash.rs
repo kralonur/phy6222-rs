@@ -2,15 +2,16 @@
 //!
 //! Reads go through the XIP window; [`read`] needs no driver instance, so
 //! factory data can be read anywhere. Erase and program go through the SPIF
-//! controller with interrupts disabled; they cannot stall instruction
-//! fetches because the image runs from SRAM (`link.x`).
+//! controller with interrupts disabled and XIP cache bypassed; under
+//! `--features xip` all flash-busy routines are pinned in `.ramfunc` (SRAM)
+//! and flush the XIP cache tags on exit.
 //!
 //! [`Flash`] implements the `embedded-storage` NOR flash traits.
 
 use crate::pac;
 use crate::{Peri, peripherals, rom};
 use core::marker::PhantomData;
-use core::ptr::read_volatile;
+use core::ptr::{read_volatile, write_volatile};
 use embedded_storage::nor_flash::{
     ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash, check_erase, check_read, check_write,
 };
@@ -22,6 +23,8 @@ pub const SECTOR: u32 = 0x1000;
 const PAGE: u32 = 0x100;
 /// XIP window base.
 const XIP_BASE: u32 = 0x1100_0000;
+/// `AP_CACHE->CTRL0` register address (cache tag flush & bypass control).
+const CACHE_CTRL0: *mut u32 = 0x4000_C000 as *mut u32;
 
 const CMD_RDSR: u8 = 0x05;
 const CMD_WREN: u8 = 0x06;
@@ -31,6 +34,7 @@ const WIP: u8 = 1;
 const WEL: u8 = 2;
 const PROTECTION: u8 = 0x7C;
 
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 fn wait_idle() -> Result<(), Error> {
     for _ in 0..100_000u32 {
         if pac::SPIF.config().read().idle() && !pac::SPIF.fcmd().read().busy() {
@@ -40,6 +44,7 @@ fn wait_idle() -> Result<(), Error> {
     Err(Error::Timeout)
 }
 
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 fn read_status() -> Result<u8, Error> {
     wait_idle()?;
     pac::SPIF.fcmd().write(|w| {
@@ -51,6 +56,7 @@ fn read_status() -> Result<u8, Error> {
     Ok(pac::SPIF.fcmd_rddata(0).read() as u8)
 }
 
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 fn wait_status_clear(mask: u8) -> Result<u8, Error> {
     for _ in 0..400_000u32 {
         let sr = read_status()?;
@@ -61,6 +67,7 @@ fn wait_status_clear(mask: u8) -> Result<u8, Error> {
     Err(Error::Timeout)
 }
 
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 fn write_enable() -> Result<(), Error> {
     pac::SPIF.fcmd().write(|w| {
         w.set_opcode(CMD_WREN);
@@ -73,6 +80,7 @@ fn write_enable() -> Result<(), Error> {
 }
 
 /// Clears block protection if set.
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 fn unlock() -> Result<(), Error> {
     if wait_status_clear(WIP)? & PROTECTION != 0 {
         write_enable()?;
@@ -90,33 +98,60 @@ fn unlock() -> Result<(), Error> {
 }
 
 /// Interrupts off and cache bypassed while the flash is busy.
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
+#[inline(never)]
 fn exclusive<R>(f: impl FnOnce() -> R) -> R {
-    critical_section::with(|_| cache_bypassed(f))
+    critical_section::with(|_| cache_bypassed(true, f))
 }
 
-fn cache_bypassed<R>(f: impl FnOnce() -> R) -> R {
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
+#[inline(never)]
+fn cache_bypassed<R>(flush_on_exit: bool, f: impl FnOnce() -> R) -> R {
     let saved = pac::PCR.cache_bypass().read();
-    pac::PCR.cache_bypass().write(|w| w.set_bypass(true));
+    if !saved.bypass() {
+        unsafe { write_volatile(CACHE_CTRL0, 0x02) };
+        pac::PCR.cache_rst().write_value(0x02);
+        pac::PCR.cache_bypass().write(|w| w.set_bypass(true));
+    }
     let r = f();
-    pac::PCR.cache_bypass().write_value(saved);
+    if !saved.bypass() {
+        if flush_on_exit {
+            unsafe { write_volatile(CACHE_CTRL0, 0x02) };
+            for _ in 0..8 {
+                cortex_m::asm::nop();
+            }
+            unsafe { write_volatile(CACHE_CTRL0, 0x03) };
+            for _ in 0..8 {
+                cortex_m::asm::nop();
+            }
+        }
+        unsafe { write_volatile(CACHE_CTRL0, 0x00) };
+        pac::PCR.cache_rst().write_value(0x03);
+        pac::PCR.cache_bypass().write_value(saved);
+    }
     r
 }
 
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 fn xip_address(off: u32) -> u32 {
     XIP_BASE + (off & (SIZE - 1))
 }
 
 /// Reads `dst.len()` bytes at flash offset `off` (wrapping at [`SIZE`]).
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 pub fn read(off: u32, dst: &mut [u8]) {
-    cache_bypassed(|| {
-        for (i, d) in dst.iter_mut().enumerate() {
-            // Keep every volatile read inside the XIP window, including at a wrap.
-            let src = xip_address(off.wrapping_add(i as u32)) as *const u8;
-            *d = unsafe { read_volatile(src) };
-        }
-    })
+    critical_section::with(|_| {
+        cache_bypassed(false, || {
+            for (i, d) in dst.iter_mut().enumerate() {
+                // Keep every volatile read inside the XIP window, including at a wrap.
+                let src = xip_address(off.wrapping_add(i as u32)) as *const u8;
+                *d = unsafe { read_volatile(src) };
+            }
+        });
+    });
 }
 
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 fn erase_sector(off: u32) -> Result<(), Error> {
     exclusive(|| {
         unlock()?;
@@ -133,6 +168,7 @@ fn erase_sector(off: u32) -> Result<(), Error> {
     })
 }
 
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 fn program(mut off: u32, mut src: &[u8]) -> Result<(), Error> {
     exclusive(|| {
         unlock()?;

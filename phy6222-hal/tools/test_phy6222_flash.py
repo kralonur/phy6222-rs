@@ -50,6 +50,29 @@ class Phy6222FlashTests(unittest.TestCase):
         self.assertGreaterEqual(len(placed), 1)
         self.assertEqual(struct.unpack_from("<I", tbl, 8)[0], pf.DEFAULT_ENTRY_ADDR)
 
+    def test_xip_and_sram_segments_pack_without_overlap(self):
+        # Small SRAM segment fits below XIP 0x11010100 (offset 0x10100)
+        sram = pf.Segment(
+            load_addr=pf.DEFAULT_ENTRY_ADDR,
+            data=struct.pack("<II", 0x1FFF_FFF0, 0x1FFF_1841) + b"\x00\xbf" * 8,
+        )
+        xip = pf.Segment(load_addr=0x1101_0100, data=b"\x70\x47" * 32)
+        tbl, placed = pf.build_rom_boot_image([xip, sram])
+        self.assertEqual(struct.unpack_from("<I", tbl, 0)[0], 2)
+        by_load = {s.load_addr: s for s in placed}
+        self.assertEqual(by_load[0x1101_0100].flash_off, 0x10100)
+        self.assertEqual(by_load[pf.DEFAULT_ENTRY_ADDR].flash_off, pf.DEFAULT_PAYLOAD_FLASH_OFF)
+
+        # Large SRAM segment (> 0x10100 - 0x5000) shifts after XIP end automatically
+        big_sram = pf.Segment(
+            load_addr=pf.DEFAULT_ENTRY_ADDR,
+            data=struct.pack("<II", 0x1FFF_FFF0, 0x1FFF_1841) + b"\xAA" * 0xC000,
+        )
+        _, placed2 = pf.build_rom_boot_image([xip, big_sram])
+        by_load2 = {s.load_addr: s for s in placed2}
+        self.assertEqual(by_load2[0x1101_0100].flash_off, 0x10100)
+        self.assertEqual(by_load2[pf.DEFAULT_ENTRY_ADDR].flash_off, 0x10100 + len(xip.data))
+
 
 if __name__ == "__main__":
     unittest.main()

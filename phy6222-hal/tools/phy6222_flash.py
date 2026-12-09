@@ -78,7 +78,9 @@ def validate_rom_boot_header(segments: list[Segment], entry_addr: int = DEFAULT_
                     f"invalid initial SP 0x{sp:08x} at 0x{entry_addr:08x} "
                     "(did you build with `--features rom-boot`?)"
                 )
-            if (reset & 1) == 0 or not (seg.load_addr <= (reset & ~1) < seg.load_addr + len(seg.data)):
+            reset_addr = reset & ~1
+            in_any_seg = any(s.load_addr <= reset_addr < s.load_addr + len(s.data) for s in segments)
+            if (reset & 1) == 0 or not in_any_seg:
                 raise ValueError(
                     f"invalid reset vector 0x{reset:08x} at 0x{entry_addr + 4:08x} "
                     "(did you build with `--features rom-boot`?)"
@@ -95,6 +97,11 @@ def build_rom_boot_image(
 ) -> tuple[bytes, list[Segment]]:
     """Builds the PHY6222 mask-ROM boot table (`0x002000`) and assigns flash offsets.
 
+    Handles both pure-SRAM (`--features rom-boot`) and SRAM + XIP flash
+    (`--features xip`) ELFs. When SRAM segments would collide with an XIP flash
+    segment, SRAM copy data is automatically shifted right after the highest XIP
+    segment (matching the PHY6222 mask ROM / `rdwr_phy62x2.py` layout).
+
     Returns `(boot_table_bytes, placed_segments)` where `boot_table_bytes` is
     flashed at `0x002000` and each placed segment is flashed at `seg.flash_off`.
     """
@@ -107,16 +114,31 @@ def build_rom_boot_image(
     struct.pack_into("<I", header, 0, len(segments))
     struct.pack_into("<I", header, 8, entry_addr)
 
+    sram_bytes = 0
+    xip_min: int | None = None
+    xip_max = 0
+    for seg in segments:
+        if PHY_SRAM_BASE <= seg.load_addr < PHY_SRAM_END:
+            sram_bytes += (len(seg.data) + 3) & ~3
+        elif PHY_FLASH_BASE <= seg.load_addr < PHY_FLASH_BASE + 0x0100_0000:
+            off = seg.load_addr - PHY_FLASH_BASE
+            end = off + len(seg.data)
+            xip_min = off if xip_min is None else min(xip_min, off)
+            xip_max = max(xip_max, end)
+        else:
+            raise ValueError(f"unsupported segment address 0x{seg.load_addr:08x}")
+
     next_off = payload_flash_off
+    if xip_min is not None and (next_off + sram_bytes) > xip_min:
+        next_off = (xip_max + 3) & ~3
+
     placed: list[Segment] = []
     for seg in segments:
         if PHY_SRAM_BASE <= seg.load_addr < PHY_SRAM_END:
             faddr = next_off
             next_off += (len(seg.data) + 3) & ~3
-        elif PHY_FLASH_BASE <= seg.load_addr < PHY_FLASH_BASE + 0x0100_0000:
-            faddr = seg.load_addr - PHY_FLASH_BASE
         else:
-            raise ValueError(f"unsupported segment address 0x{seg.load_addr:08x}")
+            faddr = seg.load_addr - PHY_FLASH_BASE
         placed.append(Segment(load_addr=seg.load_addr, data=seg.data, flash_off=faddr))
         header.extend(struct.pack("<IIII", faddr, len(seg.data), seg.load_addr, 0xFFFF_FFFF))
 
@@ -170,6 +192,7 @@ class PhyRomFlasher:
         self.flash_size = 0x80000
         self.chip = "PHY6222"
         self._cpbin = 0
+        self._erased_sectors: set[int] = set()
 
     def close(self) -> None:
         self._port.close()
@@ -234,8 +257,11 @@ class PhyRomFlasher:
         start = offset & ~(SECTOR_SIZE - 1)
         end = (offset + size + SECTOR_SIZE - 1) & ~(SECTOR_SIZE - 1)
         for sec in range(start, end, SECTOR_SIZE):
+            if sec in self._erased_sectors:
+                continue
             if not self._cmd(f"era4k {sec | self.flash_size:X}", timeout=0.5):
                 raise RuntimeError(f"sector erase failed at 0x{sec:06x}")
+            self._erased_sectors.add(sec)
 
     def write_flash(self, offset: int, data: bytes) -> None:
         self.erase_range(offset, len(data))

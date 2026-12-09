@@ -28,6 +28,11 @@ defmt = [
 ## `.app_entry` so the chip's mask ROM can boot the image directly from flash
 ## without a custom second-stage bootloader.
 rom-boot = []
+## Execute `.text` and `.rodata` directly from the 512 KB SPI NOR flash via the
+## hardware XIP cache (`0x11010100..0x1107F000`, ~443 KB), while keeping startup,
+## flash/power `.ramfunc` routines, `.data`, `.bss`, and the stack in SRAM.
+## Implies `rom-boot`.
+xip = ["rom-boot"]
 
 [dependencies]
 phy6222-pac = { path = "../phy6222-pac", features = ["rt"] }

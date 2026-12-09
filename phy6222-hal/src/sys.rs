@@ -41,6 +41,7 @@ unsafe extern "C" {
 
 /// Unbound interrupt: mask it so it cannot fire again.
 #[unsafe(no_mangle)]
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 extern "C" fn DefaultHandler_() {
     let icsr = unsafe { (*cortex_m::peripheral::SCB::PTR).icsr.read() };
     let irq = (icsr & 0x1FF).wrapping_sub(16);
@@ -50,6 +51,7 @@ extern "C" fn DefaultHandler_() {
 }
 
 /// A fault resets the chip; an unconfirmed update slot then rolls back.
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 extern "C" fn hard_fault() {
     reset()
 }
@@ -205,6 +207,7 @@ impl embedded_hal::delay::DelayNs for Delay {
 }
 
 /// Full SoC reset (RF, baseband and crystal too, unlike SYSRESETREQ).
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
 pub fn reset() -> ! {
     cortex_m::interrupt::disable();
     unsafe {
