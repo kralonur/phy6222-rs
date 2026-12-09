@@ -18,6 +18,7 @@
 //! ble.advertise_all(&pdu).unwrap();
 //! ```
 
+pub mod conn;
 pub mod ll;
 
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt as TypeInterrupt};
@@ -36,10 +37,11 @@ use embassy_hal_internal::drop::OnDrop;
 
 const PKT_FMT_BLE1M: u8 = 1;
 const LL_HW_IGN_CRC: u8 = 0x02;
-const LIRQ_MD: u32 = 0x0001;
-const LIRQ_COK: u32 = 0x0400;
+pub(super) const LIRQ_MD: u32 = 0x0001;
+pub(super) const LIRQ_RD: u32 = 0x0200;
+pub(super) const LIRQ_COK: u32 = 0x0400;
 
-struct BleIrqState {
+pub(super) struct BleIrqState {
     status: Mutex<Cell<Option<u32>>>,
     waker: Mutex<Cell<Option<Waker>>>,
 }
@@ -52,7 +54,7 @@ impl BleIrqState {
         }
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         let waker = critical_section::with(|cs| {
             self.status.borrow(cs).set(None);
             self.waker.borrow(cs).take()
@@ -68,7 +70,7 @@ impl BleIrqState {
     }
 }
 
-static BLE_IRQ: BleIrqState = BleIrqState::new();
+pub(super) static BLE_IRQ: BleIrqState = BleIrqState::new();
 
 /// Baseband interrupt handler for async [`BleRadio`]; bind it with
 /// [`crate::bind_interrupts!`] on `BB`.
@@ -209,6 +211,8 @@ pub enum AdvEvent {
         ind: ll::ConnectInd,
         /// Received signal strength in dBm.
         rssi_dbm: i16,
+        /// `sys::fine_time()` timestamp captured when `CONNECT_IND` arrived.
+        rx_time_us: u32,
     },
 }
 
@@ -238,6 +242,11 @@ impl AdvPdu {
         Self::new(PduType::AdvNonconnInd, addr, random_addr)
     }
 
+    /// Creates an empty `ADV_IND` (connectable & scannable undirected) PDU.
+    pub fn new_connectable(addr: [u8; 6], random_addr: bool) -> Self {
+        Self::new(PduType::AdvInd, addr, random_addr)
+    }
+
     /// Creates an empty `ADV_SCAN_IND` (scannable undirected) PDU.
     pub fn new_scannable(addr: [u8; 6], random_addr: bool) -> Self {
         Self::new(PduType::AdvScanInd, addr, random_addr)
@@ -246,6 +255,28 @@ impl AdvPdu {
     /// Creates an empty `SCAN_RSP` PDU.
     pub fn new_scan_rsp(addr: [u8; 6], random_addr: bool) -> Self {
         Self::new(PduType::ScanRsp, addr, random_addr)
+    }
+
+    /// Sets or clears the `ChSel` bit (header0 bit 5) advertising Channel
+    /// Selection Algorithm #2 support on connectable advertisements.
+    pub fn set_ch_sel_2(&mut self, enable: bool) -> &mut Self {
+        if enable {
+            self.buf[0] |= 1 << 5;
+        } else {
+            self.buf[0] &= !(1 << 5);
+        }
+        self
+    }
+
+    /// Replaces the raw AD payload bytes directly (used by HCI `LE Set Advertising Data`).
+    pub fn set_raw_ad(&mut self, data: &[u8]) -> Result<&mut Self, Error> {
+        if data.len() > MAX_ADV_DATA_LEN {
+            return Err(Error::PayloadTooLong);
+        }
+        self.buf[8..8 + data.len()].copy_from_slice(data);
+        self.ad_len = data.len();
+        self.buf[1] = (6 + self.ad_len) as u8;
+        Ok(self)
     }
 
     /// Returns the 6-byte advertiser address stored in this PDU (LSB first).
@@ -591,6 +622,7 @@ impl<'d> BleRadio<'d, Async> {
         }
 
         let irq = wait_bb_irq().await;
+        let rx_time_us = fine_time();
         core::mem::forget(_cleanup);
         if irq & LIRQ_COK == 0 {
             return Ok(AdvEvent::None);
@@ -598,7 +630,7 @@ impl<'d> BleRadio<'d, Async> {
         let Some(pkt) = read_rx_packet() else {
             return Ok(AdvEvent::None);
         };
-        let ev = decode_adv_event(&pkt, adv.addr());
+        let ev = decode_adv_event(&pkt, adv.addr(), rx_time_us);
         if matches!(ev, AdvEvent::ScanReq { .. })
             && let Some(rsp) = scan_rsp
         {
@@ -645,7 +677,7 @@ impl<'d> BleRadio<'d, Async> {
     }
 }
 
-async fn wait_bb_irq() -> u32 {
+pub(super) async fn wait_bb_irq() -> u32 {
     poll_fn(|cx| {
         critical_section::with(|cs| {
             if let Some(irq) = BLE_IRQ.status.borrow(cs).take() {
@@ -717,7 +749,7 @@ impl<'d, M> BleRadio<'d, M> {
         this
     }
 
-    fn configure_ble1m_base(&mut self) {
+    pub(super) fn configure_ble1m_base(&mut self) {
         unsafe {
             write_volatile(&raw mut g_rfPhyPktFmt, PKT_FMT_BLE1M);
             rf_phy_ini();
@@ -819,6 +851,7 @@ impl<'d, M> BleRadio<'d, M> {
                 return Err(Error::TxTimeout);
             }
         };
+        let rx_time_us = fine_time();
         unsafe { ll_hw_clr_irq() };
 
         if irq & LIRQ_COK == 0 {
@@ -827,7 +860,7 @@ impl<'d, M> BleRadio<'d, M> {
         let Some(pkt) = read_rx_packet() else {
             return Ok(AdvEvent::None);
         };
-        let ev = decode_adv_event(&pkt, adv.addr());
+        let ev = decode_adv_event(&pkt, adv.addr(), rx_time_us);
         if matches!(ev, AdvEvent::ScanReq { .. })
             && let Some(rsp) = scan_rsp
         {
@@ -873,7 +906,7 @@ impl<'d, M> BleRadio<'d, M> {
     }
 }
 
-fn decode_adv_event(pkt: &RxPacket, our_addr: [u8; 6]) -> AdvEvent {
+fn decode_adv_event(pkt: &RxPacket, our_addr: [u8; 6], rx_time_us: u32) -> AdvEvent {
     if let Ok(req) = ll::ScanReq::parse(pkt.raw())
         && req.adv_addr == our_addr
     {
@@ -888,6 +921,7 @@ fn decode_adv_event(pkt: &RxPacket, our_addr: [u8; 6]) -> AdvEvent {
         return AdvEvent::ConnectInd {
             ind,
             rssi_dbm: pkt.rssi_dbm,
+            rx_time_us,
         };
     }
     AdvEvent::None
@@ -1054,9 +1088,9 @@ mod tests {
         pkt.data[..wire.len()].copy_from_slice(&wire);
 
         assert_eq!(
-            decode_adv_event(&pkt, our_addr),
+            decode_adv_event(&pkt, our_addr, 1234),
             AdvEvent::ScanReq { req, rssi_dbm: -55 }
         );
-        assert_eq!(decode_adv_event(&pkt, [0; 6]), AdvEvent::None);
+        assert_eq!(decode_adv_event(&pkt, [0; 6], 1234), AdvEvent::None);
     }
 }
