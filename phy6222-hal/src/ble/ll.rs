@@ -8,6 +8,8 @@
 //! This module forms the protocol layer for building a pure-Rust BLE
 //! peripheral Link Layer / `bt-hci` controller on top of [`super::BleRadio`].
 
+use super::BlePhy;
+
 /// Standard BLE advertising channel Access Address (`0x8E89BED6`).
 pub const ADV_ACCESS_ADDRESS: u32 = 0x8E89_BED6;
 /// Standard BLE advertising channel 24-bit CRC initialization (`0x555555`).
@@ -478,6 +480,28 @@ pub enum LlControlPdu {
         /// HCI disconnect reason code (e.g. `0x13` = Remote User Terminated).
         error_code: u8,
     },
+    /// `LL_ENC_REQ` (`0x03`).
+    EncReq {
+        /// 64-bit random number from central (LSB first).
+        rand: [u8; 8],
+        /// 16-bit Encrypted Diversifier (LSB first).
+        ediv: u16,
+        /// Central session key diversifier `SKDm` (8 bytes, LSB first).
+        skd_m: [u8; 8],
+        /// Central initialization vector `IVm` (4 bytes, LSB first).
+        iv_m: [u8; 4],
+    },
+    /// `LL_ENC_RSP` (`0x04`).
+    EncRsp {
+        /// Peripheral session key diversifier `SKDs` (8 bytes, LSB first).
+        skd_s: [u8; 8],
+        /// Peripheral initialization vector `IVs` (4 bytes, LSB first).
+        iv_s: [u8; 4],
+    },
+    /// `LL_START_ENC_REQ` (`0x05`).
+    StartEncReq,
+    /// `LL_START_ENC_RSP` (`0x06`).
+    StartEncRsp,
     /// `LL_UNKNOWN_RSP` (`0x07`).
     UnknownRsp {
         /// Unrecognized opcode echoed back to the peer.
@@ -487,6 +511,10 @@ pub enum LlControlPdu {
     FeatureReq(u64),
     /// `LL_FEATURE_RSP` (`0x09`).
     FeatureRsp(u64),
+    /// `LL_PAUSE_ENC_REQ` (`0x0A`).
+    PauseEncReq,
+    /// `LL_PAUSE_ENC_RSP` (`0x0B`).
+    PauseEncRsp,
     /// `LL_VERSION_IND` (`0x0C`).
     VersionInd(VersionInfo),
     /// `LL_REJECT_IND` (`0x0D`).
@@ -519,6 +547,29 @@ pub enum LlControlPdu {
         max_tx_octets: u16,
         /// Max TX time in µs.
         max_tx_time: u16,
+    },
+    /// `LL_PHY_REQ` (`0x16`).
+    PhyReq {
+        /// Sender's preferred TX PHYs bitmask (`0x01`=1M, `0x02`=2M, `0x04`=Coded).
+        tx_phys: u8,
+        /// Sender's preferred RX PHYs bitmask.
+        rx_phys: u8,
+    },
+    /// `LL_PHY_RSP` (`0x17`).
+    PhyRsp {
+        /// Responder's preferred TX PHYs bitmask.
+        tx_phys: u8,
+        /// Responder's preferred RX PHYs bitmask.
+        rx_phys: u8,
+    },
+    /// `LL_PHY_UPDATE_IND` (`0x18`).
+    PhyUpdateInd {
+        /// Central-to-peripheral PHY bitmask (`0` = no change).
+        m_to_s_phy: u8,
+        /// Peripheral-to-central PHY bitmask (`0` = no change).
+        s_to_m_phy: u8,
+        /// Connection event counter instant at which the PHY change takes effect.
+        instant: u16,
     },
     /// Any other LL Control opcode.
     Unknown(u8),
@@ -563,6 +614,46 @@ impl LlControlPdu {
                 }
                 Ok(Self::TerminateInd { error_code: d[0] })
             }
+            0x03 => {
+                if d.len() != 22 {
+                    return Err(LlError::MalformedPdu);
+                }
+                let mut rand = [0u8; 8];
+                let mut skd_m = [0u8; 8];
+                let mut iv_m = [0u8; 4];
+                rand.copy_from_slice(&d[0..8]);
+                let ediv = u16::from_le_bytes([d[8], d[9]]);
+                skd_m.copy_from_slice(&d[10..18]);
+                iv_m.copy_from_slice(&d[18..22]);
+                Ok(Self::EncReq {
+                    rand,
+                    ediv,
+                    skd_m,
+                    iv_m,
+                })
+            }
+            0x04 => {
+                if d.len() != 12 {
+                    return Err(LlError::MalformedPdu);
+                }
+                let mut skd_s = [0u8; 8];
+                let mut iv_s = [0u8; 4];
+                skd_s.copy_from_slice(&d[0..8]);
+                iv_s.copy_from_slice(&d[8..12]);
+                Ok(Self::EncRsp { skd_s, iv_s })
+            }
+            0x05 => {
+                if !d.is_empty() {
+                    return Err(LlError::MalformedPdu);
+                }
+                Ok(Self::StartEncReq)
+            }
+            0x06 => {
+                if !d.is_empty() {
+                    return Err(LlError::MalformedPdu);
+                }
+                Ok(Self::StartEncRsp)
+            }
             0x07 => {
                 if d.len() != 1 {
                     return Err(LlError::MalformedPdu);
@@ -581,6 +672,18 @@ impl LlControlPdu {
                 } else {
                     Self::FeatureRsp(features)
                 })
+            }
+            0x0A => {
+                if !d.is_empty() {
+                    return Err(LlError::MalformedPdu);
+                }
+                Ok(Self::PauseEncReq)
+            }
+            0x0B => {
+                if !d.is_empty() {
+                    return Err(LlError::MalformedPdu);
+                }
+                Ok(Self::PauseEncRsp)
             }
             0x0C => {
                 if d.len() != 5 {
@@ -634,6 +737,32 @@ impl LlControlPdu {
                     }
                 })
             }
+            0x16 | 0x17 => {
+                if d.len() != 2 {
+                    return Err(LlError::MalformedPdu);
+                }
+                Ok(if op == 0x16 {
+                    Self::PhyReq {
+                        tx_phys: d[0],
+                        rx_phys: d[1],
+                    }
+                } else {
+                    Self::PhyRsp {
+                        tx_phys: d[0],
+                        rx_phys: d[1],
+                    }
+                })
+            }
+            0x18 => {
+                if d.len() != 4 {
+                    return Err(LlError::MalformedPdu);
+                }
+                Ok(Self::PhyUpdateInd {
+                    m_to_s_phy: d[0],
+                    s_to_m_phy: d[1],
+                    instant: u16::from_le_bytes([d[2], d[3]]),
+                })
+            }
             other => Ok(Self::Unknown(other)),
         }
     }
@@ -644,10 +773,15 @@ impl LlControlPdu {
             Self::ConnectionUpdateInd { .. } => 12,
             Self::ChannelMapInd { .. } => 8,
             Self::TerminateInd { .. } | Self::UnknownRsp { .. } | Self::RejectInd { .. } => 2,
+            Self::EncReq { .. } => 23,
+            Self::EncRsp { .. } => 13,
+            Self::StartEncReq | Self::StartEncRsp | Self::PauseEncReq | Self::PauseEncRsp => 1,
             Self::FeatureReq(_) | Self::FeatureRsp(_) => 9,
             Self::VersionInd(_) => 6,
             Self::PingReq | Self::PingRsp => 1,
             Self::LengthReq { .. } | Self::LengthRsp { .. } => 9,
+            Self::PhyReq { .. } | Self::PhyRsp { .. } => 3,
+            Self::PhyUpdateInd { .. } => 5,
             Self::Unknown(_) => 1,
         };
         if out.len() < need {
@@ -679,6 +813,25 @@ impl LlControlPdu {
                 out[0] = 0x02;
                 out[1] = error_code;
             }
+            Self::EncReq {
+                rand,
+                ediv,
+                skd_m,
+                iv_m,
+            } => {
+                out[0] = 0x03;
+                out[1..9].copy_from_slice(&rand);
+                out[9..11].copy_from_slice(&ediv.to_le_bytes());
+                out[11..19].copy_from_slice(&skd_m);
+                out[19..23].copy_from_slice(&iv_m);
+            }
+            Self::EncRsp { skd_s, iv_s } => {
+                out[0] = 0x04;
+                out[1..9].copy_from_slice(&skd_s);
+                out[9..13].copy_from_slice(&iv_s);
+            }
+            Self::StartEncReq => out[0] = 0x05,
+            Self::StartEncRsp => out[0] = 0x06,
             Self::UnknownRsp { unknown_type } => {
                 out[0] = 0x07;
                 out[1] = unknown_type;
@@ -691,6 +844,8 @@ impl LlControlPdu {
                 out[0] = 0x09;
                 out[1..9].copy_from_slice(&f.to_le_bytes());
             }
+            Self::PauseEncReq => out[0] = 0x0A,
+            Self::PauseEncRsp => out[0] = 0x0B,
             Self::VersionInd(v) => {
                 out[0] = 0x0C;
                 out[1] = v.vers_nr;
@@ -726,6 +881,26 @@ impl LlControlPdu {
                 out[3..5].copy_from_slice(&max_rx_time.to_le_bytes());
                 out[5..7].copy_from_slice(&max_tx_octets.to_le_bytes());
                 out[7..9].copy_from_slice(&max_tx_time.to_le_bytes());
+            }
+            Self::PhyReq { tx_phys, rx_phys } => {
+                out[0] = 0x16;
+                out[1] = tx_phys;
+                out[2] = rx_phys;
+            }
+            Self::PhyRsp { tx_phys, rx_phys } => {
+                out[0] = 0x17;
+                out[1] = tx_phys;
+                out[2] = rx_phys;
+            }
+            Self::PhyUpdateInd {
+                m_to_s_phy,
+                s_to_m_phy,
+                instant,
+            } => {
+                out[0] = 0x18;
+                out[1] = m_to_s_phy;
+                out[2] = s_to_m_phy;
+                out[3..5].copy_from_slice(&instant.to_le_bytes());
             }
             Self::Unknown(op) => out[0] = op,
         }
@@ -777,8 +952,22 @@ pub struct ConnectionState {
     pub nesn: bool,
     /// Set if the peer sent `LL_TERMINATE_IND`.
     pub terminated_reason: Option<u8>,
+    /// Active TX PHY (peripheral → central).
+    pub tx_phy: BlePhy,
+    /// Active RX PHY (central → peripheral).
+    pub rx_phy: BlePhy,
+    /// Preferred TX PHYs advertised in `LL_PHY_RSP` (`0x01`=1M, `0x02`=2M, `0x04`=Coded).
+    pub preferred_tx_phys: u8,
+    /// Preferred RX PHYs advertised in `LL_PHY_RSP`.
+    pub preferred_rx_phys: u8,
+    /// Set to `Some((tx_phy, rx_phy))` during `step_event()` when a scheduled
+    /// `LL_PHY_UPDATE_IND` takes effect at its instant.
+    pub phy_updated_this_event: Option<(BlePhy, BlePhy)>,
+    /// Peer LE features learned from `LL_FEATURE_REQ` / `LL_FEATURE_RSP`.
+    pub peer_features: Option<u64>,
     pending_channel_map: Option<(ChannelMap, u16)>,
     pending_conn_update: Option<PendingConnUpdate>,
+    pending_phy_update: Option<(BlePhy, BlePhy, u16)>,
     sent_version_ind: bool,
 }
 
@@ -805,17 +994,25 @@ impl ConnectionState {
             sn: false,
             nesn: false,
             terminated_reason: None,
+            tx_phy: BlePhy::Le1M,
+            rx_phy: BlePhy::Le1M,
+            preferred_tx_phys: 0x07, // 1M | 2M | Coded
+            preferred_rx_phys: 0x07,
+            phy_updated_this_event: None,
+            peer_features: None,
             pending_channel_map: None,
             pending_conn_update: None,
+            pending_phy_update: None,
             sent_version_ind: false,
         })
     }
 
     /// Computes `(ble_data_channel, rf_channel_offset)` for the current
-    /// `event_counter`, applying any pending channel-map or connection-parameter
-    /// update scheduled for this instant, then advances `event_counter`.
+    /// `event_counter`, applying any pending channel-map, connection-parameter,
+    /// or PHY update scheduled for this instant, then advances `event_counter`.
     pub fn step_event(&mut self) -> (u8, u8) {
         let counter = self.event_counter;
+        self.phy_updated_this_event = None;
         if let Some((new_map, instant)) = self.pending_channel_map
             && instant == counter
         {
@@ -829,6 +1026,14 @@ impl ConnectionState {
             self.latency = upd.latency;
             self.timeout = upd.timeout;
             self.pending_conn_update = None;
+        }
+        if let Some((new_tx, new_rx, instant)) = self.pending_phy_update
+            && instant == counter
+        {
+            self.tx_phy = new_tx;
+            self.rx_phy = new_rx;
+            self.phy_updated_this_event = Some((new_tx, new_rx));
+            self.pending_phy_update = None;
         }
 
         let ch = match &mut self.csa {
@@ -896,7 +1101,14 @@ impl ConnectionState {
                 self.terminated_reason = Some(error_code);
                 None
             }
-            LlControlPdu::FeatureReq(peer_features) => Some(LlControlPdu::FeatureRsp(peer_features & local_features)),
+            LlControlPdu::FeatureReq(peer_features) => {
+                self.peer_features = Some(peer_features);
+                Some(LlControlPdu::FeatureRsp(peer_features & local_features))
+            }
+            LlControlPdu::FeatureRsp(peer_features) => {
+                self.peer_features = Some(peer_features);
+                None
+            }
             LlControlPdu::VersionInd(_) => {
                 if !self.sent_version_ind {
                     self.sent_version_ind = true;
@@ -917,8 +1129,38 @@ impl ConnectionState {
                 max_tx_octets: max_tx_octets.clamp(27, 251),
                 max_tx_time: max_tx_time.clamp(328, 2120),
             }),
+            LlControlPdu::PhyReq { .. } => Some(LlControlPdu::PhyRsp {
+                tx_phys: self.preferred_tx_phys,
+                rx_phys: self.preferred_rx_phys,
+            }),
+            LlControlPdu::PhyUpdateInd {
+                m_to_s_phy,
+                s_to_m_phy,
+                instant,
+            } => {
+                let new_rx = if m_to_s_phy == 0 {
+                    self.rx_phy
+                } else {
+                    BlePhy::from_bitmask(m_to_s_phy).unwrap_or(self.rx_phy)
+                };
+                let new_tx = if s_to_m_phy == 0 {
+                    self.tx_phy
+                } else {
+                    BlePhy::from_bitmask(s_to_m_phy).unwrap_or(self.tx_phy)
+                };
+                if m_to_s_phy != 0 || s_to_m_phy != 0 {
+                    self.pending_phy_update = Some((new_tx, new_rx, instant));
+                }
+                None
+            }
             LlControlPdu::Unknown(op) => Some(LlControlPdu::UnknownRsp { unknown_type: op }),
-            LlControlPdu::FeatureRsp(_)
+            LlControlPdu::EncReq { .. }
+            | LlControlPdu::EncRsp { .. }
+            | LlControlPdu::StartEncReq
+            | LlControlPdu::StartEncRsp
+            | LlControlPdu::PauseEncReq
+            | LlControlPdu::PauseEncRsp
+            | LlControlPdu::PhyRsp { .. }
             | LlControlPdu::LengthRsp { .. }
             | LlControlPdu::PingRsp
             | LlControlPdu::RejectInd { .. }

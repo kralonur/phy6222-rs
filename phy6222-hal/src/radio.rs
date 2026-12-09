@@ -314,6 +314,10 @@ fn apply_channel_regs() {
 }
 
 pub(crate) fn apply_channel_regs_for(chn: u8) {
+    apply_channel_regs_for_phy(chn, false);
+}
+
+pub(crate) fn apply_channel_regs_for_phy(chn: u8, is_2m: bool) {
     if chn & 0x0F == 0 {
         // 16 MHz harmonic: plain channel, spur notch on
         pac::BB.rf_chn().write(|w| w.set_chn(chn));
@@ -333,11 +337,21 @@ pub(crate) fn apply_channel_regs_for(chn: u8) {
         });
     }
     let idx = u32::from(chn).clamp(2, 80);
-    let (tp0, tp1) = unsafe {
+    let (tp0_2m, tp1_2m) = unsafe {
         (
-            i32::from(read_volatile(&raw const g_rfPhyTpCal0)),
-            i32::from(read_volatile(&raw const g_rfPhyTpCal1)),
+            read_volatile(&raw const g_rfPhyTpCal0_2Mbps),
+            read_volatile(&raw const g_rfPhyTpCal1_2Mbps),
         )
+    };
+    let (tp0, tp1) = if is_2m && tp0_2m != 0 {
+        (i32::from(tp0_2m), i32::from(tp1_2m))
+    } else {
+        unsafe {
+            (
+                i32::from(read_volatile(&raw const g_rfPhyTpCal0)),
+                i32::from(read_volatile(&raw const g_rfPhyTpCal1)),
+            )
+        }
     };
     // RF_PHY_TPCAL_CALC, in C int arithmetic
     let n = ((idx - 2) >> 1) as i32;

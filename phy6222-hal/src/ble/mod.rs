@@ -39,7 +39,75 @@ use critical_section::Mutex;
 use embassy_hal_internal::drop::OnDrop;
 
 const PKT_FMT_BLE1M: u8 = 1;
+const PKT_FMT_BLE2M: u8 = 2;
+const PKT_FMT_BLR500K: u8 = 3;
+const PKT_FMT_BLR125K: u8 = 4;
 const LL_HW_IGN_CRC: u8 = 0x02;
+
+/// BLE 5.0 physical layer modulation / coding mode supported by the PHY6222 baseband.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum BlePhy {
+    /// BLE 1M uncoded PHY (`1 Mbps`, `PKT_FMT_BLE1M`).
+    #[default]
+    Le1M,
+    /// BLE 2M high-throughput uncoded PHY (`2 Mbps`, `PKT_FMT_BLE2M`).
+    Le2M,
+    /// BLE Long Range Coded PHY S=2 (`500 kbps`, `PKT_FMT_BLR500K`).
+    LeCodedS2,
+    /// BLE Long Range Coded PHY S=8 (`125 kbps`, `PKT_FMT_BLR125K`).
+    LeCodedS8,
+}
+
+impl BlePhy {
+    /// PHY6222 ROM/baseband packet format ID (`g_rfPhyPktFmt` / `rf_phy_bb_cfg`).
+    pub const fn pkt_fmt(self) -> u8 {
+        match self {
+            Self::Le1M => PKT_FMT_BLE1M,
+            Self::Le2M => PKT_FMT_BLE2M,
+            Self::LeCodedS2 => PKT_FMT_BLR500K,
+            Self::LeCodedS8 => PKT_FMT_BLR125K,
+        }
+    }
+
+    /// Standard BLE HCI PHY number (`1` = 1M, `2` = 2M, `3` = Coded).
+    pub const fn hci_code(self) -> u8 {
+        match self {
+            Self::Le1M => 0x01,
+            Self::Le2M => 0x02,
+            Self::LeCodedS2 | Self::LeCodedS8 => 0x03,
+        }
+    }
+
+    /// Standard BLE PHY preference bitmask (`0x01` = 1M, `0x02` = 2M, `0x04` = Coded).
+    pub const fn bitmask(self) -> u8 {
+        match self {
+            Self::Le1M => 0x01,
+            Self::Le2M => 0x02,
+            Self::LeCodedS2 | Self::LeCodedS8 => 0x04,
+        }
+    }
+
+    /// Selects the highest-throughput PHY from a BLE `LL_PHY_REQ` / `LL_PHY_UPDATE_IND`
+    /// PHY bitmask (`0x01` = 1M, `0x02` = 2M, `0x04` = Coded). Returns `None` if no
+    /// recognized PHY bit is set.
+    pub const fn from_bitmask(mask: u8) -> Option<Self> {
+        if (mask & 0x02) != 0 {
+            Some(Self::Le2M)
+        } else if (mask & 0x01) != 0 {
+            Some(Self::Le1M)
+        } else if (mask & 0x04) != 0 {
+            Some(Self::LeCodedS2)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` for BLE 2M PHY (which uses the 2M two-point calibration registers).
+    pub const fn is_2m(self) -> bool {
+        matches!(self, Self::Le2M)
+    }
+}
 pub(super) const LIRQ_MD: u32 = 0x0001;
 pub(super) const LIRQ_RD: u32 = 0x0200;
 pub(super) const LIRQ_COK: u32 = 0x0400;
@@ -511,11 +579,12 @@ impl Default for Config {
     }
 }
 
-/// BLE 1M PHY advertising transmitter and passive scanner.
+/// BLE 1M/2M/Coded PHY advertising transmitter, passive scanner, and connection radio.
 pub struct BleRadio<'d, M = Blocking> {
     _p: PhantomData<&'d mut ()>,
     _mode: PhantomData<M>,
     tx_power: u8,
+    phy: BlePhy,
 }
 
 impl<'d> BleRadio<'d, Blocking> {
@@ -747,17 +816,40 @@ impl<'d, M> BleRadio<'d, M> {
             _p: PhantomData,
             _mode: PhantomData,
             tx_power,
+            phy: BlePhy::Le1M,
         };
         this.configure_ble1m_base();
         this
     }
 
+    /// Returns the currently configured BLE PHY.
+    pub const fn phy(&self) -> BlePhy {
+        self.phy
+    }
+
+    /// Switches the baseband PHY (`1M`, `2M`, `Coded S=2`, or `Coded S=8`).
+    ///
+    /// Note that legacy primary advertising (`advertise*`, `scan_once*`) always
+    /// uses `BlePhy::Le1M` as required by the Bluetooth specification.
+    pub fn set_phy(&mut self, phy: BlePhy) {
+        self.configure_ble_base(phy);
+    }
+
     pub(super) fn configure_ble1m_base(&mut self) {
+        self.configure_ble_base(BlePhy::Le1M);
+    }
+
+    pub(super) fn configure_ble_base(&mut self, phy: BlePhy) {
+        let fmt = phy.pkt_fmt();
+        self.phy = phy;
         unsafe {
-            write_volatile(&raw mut g_rfPhyPktFmt, PKT_FMT_BLE1M);
+            write_volatile(&raw mut g_rfPhyPktFmt, fmt);
             rf_phy_ini();
+            if phy != BlePhy::Le1M {
+                rf_phy_bb_cfg(fmt);
+            }
             rf_phy_set_txPower(self.tx_power);
-            ll_hw_set_timing(PKT_FMT_BLE1M);
+            ll_hw_set_timing(fmt);
             ll_hw_set_tfifo_space(0x200);
             ll_hw_ign_rfifo(LL_HW_IGN_CRC);
             ll_hw_set_irq(0);

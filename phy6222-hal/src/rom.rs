@@ -27,10 +27,13 @@ unsafe extern "C" {
     pub static mut g_rfPhyFreqOffSet: i8;
     pub static g_rfPhyTpCal0: u8;
     pub static g_rfPhyTpCal1: u8;
+    pub static g_rfPhyTpCal0_2Mbps: u8;
+    pub static g_rfPhyTpCal1_2Mbps: u8;
     pub static mut g_rfPhyRxDcIQ: u32;
     pub fn rf_phy_ini();
     pub fn rf_phy_set_txPower(p: u8);
     pub fn rf_phy_ana_cfg();
+    pub fn rf_phy_bb_cfg(pkt_fmt: u8);
     pub fn rf_tpCal_cfg_avg(chn: u8, cnt: u8);
     pub fn rf_rxDcoc_cfg(chn: u8, bw: u8, dc: *mut u32);
     pub fn rf_phy_get_pktFoot(rssi: *mut u8, foff: *mut u16, cs: *mut u8);
