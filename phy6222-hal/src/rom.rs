@@ -51,6 +51,7 @@ unsafe extern "C" {
     pub fn ll_hw_set_stx();
     pub fn ll_hw_set_trx();
     pub fn ll_hw_set_rtx();
+    pub fn ll_hw_set_trlp(sn_nesn: u8, tx_pkt_num: u8, rx_pkt_num: u8, md_rx: u8);
     pub fn ll_hw_set_rtlp(sn_nesn: u8, tx_pkt_num: u8, rx_pkt_num: u8, md_rx: u8, rd_cnt_ini: u32);
     pub fn ll_hw_set_rtlp_1st(sn_nesn: u8, tx_pkt_num: u8, rx_pkt_num: u8, md_rx: u8);
     pub fn ll_hw_set_rx_timeout(timeout_us: u32);

@@ -748,6 +748,67 @@ impl<'d> BleRadio<'d, Async> {
         }
         read_rx_packet()
     }
+
+    /// Listens on `channel` for up to `timeout_us` µs for a connectable
+    /// advertising PDU (`ADV_IND` or `ADV_DIRECT_IND`) matching `target` (or any
+    /// connectable advertiser when `target` is `None`), and immediately replies
+    /// with `connect_ind` on the already-tuned channel.
+    ///
+    /// Returns `Ok(Some((tx_done_us, rssi_dbm, adv_addr, adv_random)))` when
+    /// `CONNECT_IND` was transmitted, or `Ok(None)` if no matching advertiser
+    /// was heard within `timeout_us`.
+    pub async fn initiate_async(
+        &mut self,
+        channel: AdvChannel,
+        target: Option<([u8; 6], bool)>,
+        connect_ind: &mut ll::ConnectInd,
+        timeout_us: u32,
+    ) -> Result<Option<(u32, i16)>, Error> {
+        let Some(pkt) = self.scan_once_async(channel, timeout_us).await else {
+            return Ok(None);
+        };
+        if !matches!(pkt.pdu_type(), PduType::AdvInd | PduType::AdvDirectInd) {
+            return Ok(None);
+        }
+        let Some(adv_addr) = pkt.addr() else {
+            return Ok(None);
+        };
+        let adv_random = pkt.tx_random();
+        if let Some((want_addr, want_random)) = target
+            && (adv_addr != want_addr || adv_random != want_random)
+        {
+            return Ok(None);
+        }
+
+        connect_ind.adv_addr = adv_addr;
+        connect_ind.adv_random = adv_random;
+        let wire = connect_ind.encode();
+
+        BLE_IRQ.clear();
+        let _cleanup = OnDrop::new(|| {
+            bbll_stop();
+            unsafe {
+                ll_hw_set_irq(0);
+                ll_hw_clr_irq();
+            }
+            BLE_IRQ.clear();
+        });
+
+        // Radio is already configured in BLE 1M and tuned to `channel`; send immediately
+        // to stay inside the 150 µs BLE T_IFS turnaround window.
+        unsafe {
+            ll_hw_rst_tfifo();
+            ll_hw_write_tfifo(wire.as_ptr(), wire.len() as u16);
+            ll_hw_set_stx();
+            ll_hw_clr_irq();
+            ll_hw_set_irq(LIRQ_MD);
+            ll_hw_trigger();
+        }
+        let _irq = wait_bb_irq().await;
+        let tx_done_us = fine_time();
+        core::mem::forget(_cleanup);
+        Ok(Some((tx_done_us, pkt.rssi_dbm)))
+    }
 }
 
 pub(super) async fn wait_bb_irq() -> u32 {

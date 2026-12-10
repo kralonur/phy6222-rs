@@ -17,6 +17,80 @@ pub const ADV_CRC_INIT: u32 = 0x55_5555;
 /// Number of BLE data channels (`0..=36`).
 pub const NUM_DATA_CHANNELS: usize = 37;
 
+/// Validates a 32-bit BLE Data Channel Access Address per Bluetooth Core Spec
+/// Vol 6 Part B §2.1.2.
+pub const fn is_valid_access_address(aa: u32) -> bool {
+    // Must not equal the advertising access address or differ in only 1 bit.
+    let diff = aa ^ ADV_ACCESS_ADDRESS;
+    if diff == 0 || diff.count_ones() <= 1 {
+        return false;
+    }
+    // Must not have all four octets equal.
+    let b0 = aa as u8;
+    let b1 = (aa >> 8) as u8;
+    let b2 = (aa >> 16) as u8;
+    let b3 = (aa >> 24) as u8;
+    if b0 == b1 && b1 == b2 && b2 == b3 {
+        return false;
+    }
+    // No more than 6 consecutive zeros or ones, and at least 2 transitions in the 6 MSBs.
+    let mut run = 1u32;
+    let mut transitions = 0u32;
+    let mut msb_transitions = 0u32;
+    let mut i = 1u32;
+    while i < 32 {
+        let cur = (aa >> i) & 1;
+        let prev = (aa >> (i - 1)) & 1;
+        if cur == prev {
+            run += 1;
+            if run > 6 {
+                return false;
+            }
+        } else {
+            run = 1;
+            transitions += 1;
+            if i >= 26 {
+                msb_transitions += 1;
+            }
+        }
+        i += 1;
+    }
+    transitions <= 24 && msb_transitions >= 2
+}
+
+/// Generates a Bluetooth-spec-compliant 32-bit Data Channel Access Address from
+/// an arbitrary 32-bit entropy seed.
+pub const fn generate_access_address(seed: u32) -> u32 {
+    let mut x = seed ^ 0xA55A_5AA5;
+    let mut attempts = 0u32;
+    while attempts < 256 {
+        // xorshift32 mixing
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x = x.wrapping_add(0x9E37_79B9);
+        if is_valid_access_address(x) {
+            return x;
+        }
+        attempts += 1;
+    }
+    0x5065_5DAB
+}
+
+/// Picks the preferred BLE PHY from a PHY bitmask (`0x01`=1M, `0x02`=2M, `0x04`=Coded),
+/// preferring 2M > 1M > Coded S=2.
+pub const fn choose_phy_from_mask(mask: u8) -> Option<BlePhy> {
+    if (mask & 0x02) != 0 {
+        Some(BlePhy::Le2M)
+    } else if (mask & 0x01) != 0 {
+        Some(BlePhy::Le1M)
+    } else if (mask & 0x04) != 0 {
+        Some(BlePhy::LeCodedS2)
+    } else {
+        None
+    }
+}
+
 /// Link Layer codec or protocol error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -1007,6 +1081,11 @@ impl ConnectionState {
         })
     }
 
+    /// Schedules a local PHY change to take effect when `event_counter == instant`.
+    pub fn schedule_phy_update(&mut self, tx_phy: BlePhy, rx_phy: BlePhy, instant: u16) {
+        self.pending_phy_update = Some((tx_phy, rx_phy, instant));
+    }
+
     /// Computes `(ble_data_channel, rf_channel_offset)` for the current
     /// `event_counter`, applying any pending channel-map, connection-parameter,
     /// or PHY update scheduled for this instant, then advances `event_counter`.
@@ -1212,6 +1291,22 @@ mod tests {
 
         assert_eq!(Csa1::new(4), Err(LlError::InvalidHopIncrement));
         assert_eq!(Csa1::new(17), Err(LlError::InvalidHopIncrement));
+    }
+
+    #[test]
+    fn access_address_generator_satisfies_ble_spec_rules() {
+        assert!(!is_valid_access_address(ADV_ACCESS_ADDRESS));
+        assert!(!is_valid_access_address(ADV_ACCESS_ADDRESS ^ 1));
+        assert!(!is_valid_access_address(0x0000_0000));
+        assert!(!is_valid_access_address(0xAAAA_AAAA));
+        assert!(!is_valid_access_address(0x5555_5555));
+        assert!(!is_valid_access_address(0x00FF_1234)); // >6 consecutive zeros/ones
+        assert!(is_valid_access_address(0x5065_5DAB));
+
+        for seed in [0u32, 1, 42, 0x1234_5678, ADV_ACCESS_ADDRESS, u32::MAX] {
+            let aa = generate_access_address(seed);
+            assert!(is_valid_access_address(aa), "seed {seed:#x} -> invalid AA {aa:#x}");
+        }
     }
 
     #[test]

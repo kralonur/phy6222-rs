@@ -22,6 +22,8 @@ use core::ptr::write_volatile;
 use embassy_hal_internal::drop::OnDrop;
 
 const LL_HW_TFIFO: *mut u32 = 0x4003_1400 as *mut u32;
+const LL_HW_TRLP: u8 = 0x20;
+const LL_HW_TRLP_EMPT: u8 = 0x22;
 const LL_HW_RTLP: u8 = 0x30;
 const LL_HW_RTLP_1ST: u8 = 0x31;
 const LL_HW_RTLP_EMPT: u8 = 0x32;
@@ -34,6 +36,10 @@ const FINE_TIME_MASK: u32 = (1 << 22) - 1;
 const LOCAL_SCA_PPM: u32 = 500;
 /// Lead time before the expected central TX anchor (µs) to turn on RX.
 const RX_LEAD_US: u32 = 250;
+
+/// Wire-encoded TX Data Channel PDU popped by host tests.
+#[cfg(test)]
+pub(crate) type TxWirePdu = (DataHeader, u8, [u8; MAX_WIRE_PAYLOAD], bool, Option<u8>);
 
 /// Maximum BLE 4.2/5.0 data channel plaintext payload length in bytes.
 pub const MAX_DATA_PAYLOAD: usize = 251;
@@ -826,6 +832,613 @@ impl PeripheralConn {
             rx_count,
         })
     }
+
+    #[cfg(test)]
+    pub(crate) fn take_next_tx_wire<A: Aes128Block>(&mut self, aes: Option<&mut A>) -> Option<TxWirePdu> {
+        if self.tx_queue.len() == 0 {
+            return None;
+        }
+        if self.enc_tx_active
+            && let (Some(ccm), Some(aes_ref)) = (self.ccm.as_mut(), aes)
+            && let Some(slot) = self.tx_queue.get_mut(0)
+        {
+            slot.encrypt_in_place(ccm, aes_ref);
+        }
+        let slot = *self.tx_queue.get(0)?;
+        let (acked_acl, acked_term) = self.tx_queue.pop_acked(1);
+        let hdr = DataHeader {
+            llid: slot.llid,
+            nesn: self.state.nesn,
+            sn: self.state.sn,
+            md: self.tx_queue.len() > 0,
+            len: slot.len,
+        };
+        let term = if acked_term {
+            Some(self.local_terminate_reason.unwrap_or(0x16))
+        } else {
+            None
+        };
+        Some((hdr, slot.len, slot.data, acked_acl > 0, term))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_rx_wire<A: Aes128Block>(
+        &mut self,
+        hdr: DataHeader,
+        raw_payload: &[u8],
+        aes: Option<&mut A>,
+    ) -> Result<(Option<RxDataPdu>, Option<EncEvent>), ConnError> {
+        let out = self.process_rx_pdu(hdr, raw_payload, aes)?;
+        if let Some(reason) = self.state.terminated_reason {
+            return Err(ConnError::Terminated(reason));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CentralEncPhase {
+    Plain,
+    WaitPauseEncRsp {
+        ltk_le: [u8; 16],
+        rand: [u8; 8],
+        ediv: u16,
+    },
+    WaitEncRsp {
+        ltk_le: [u8; 16],
+        skd_m: [u8; 8],
+        iv_m: [u8; 4],
+    },
+    WaitStartEncReq,
+    WaitStartEncRsp,
+    Encrypted,
+}
+
+/// Real-time BLE 1M/2M/Coded Central (Master) connection runner using PHY6222
+/// hardware `TRLP` (TX→RX loop) baseband mode, with AES-CCM encryption and PHY
+/// update initiation.
+pub struct CentralConn {
+    state: ConnectionState,
+    local_version: VersionInfo,
+    local_features: u64,
+    ll_mode: u8,
+    sn_nesn: u8,
+    last_anchor_us: u32,
+    next_due_us: u32,
+    established: bool,
+    missed_events: u16,
+    unheard_us: u32,
+    tx_in_flight: u8,
+    local_terminate_reason: Option<u8>,
+    tx_queue: TxQueue,
+    enc_phase: CentralEncPhase,
+    ccm: Option<BleCcm>,
+    enc_rx_active: bool,
+    enc_tx_active: bool,
+    was_encrypted: bool,
+    enc_prng: u64,
+}
+
+impl CentralConn {
+    /// Creates a new central connection from the transmitted [`ll::ConnectInd`]
+    /// and the `fine_time()` timestamp (`tx_done_us`) captured when `CONNECT_IND`
+    /// finished transmitting.
+    pub fn new(ind: &ll::ConnectInd, tx_done_us: u32) -> Result<Self, ConnError> {
+        let state = ConnectionState::from_connect_ind(ind, true).map_err(ConnError::InvalidParams)?;
+        let first_offset_us = 1_250u32 + u32::from(ind.win_offset) * 1_250;
+        let next_due_us = tx_done_us.wrapping_add(first_offset_us) & FINE_TIME_MASK;
+        let enc_prng = u64::from(ind.access_address)
+            ^ (u64::from(ind.crc_init) << 32)
+            ^ u64::from(tx_done_us)
+            ^ 0xD1B5_4A32_D192_ED03;
+        Ok(Self {
+            state,
+            local_version: VersionInfo::default(),
+            local_features: DEFAULT_LL_FEATURES,
+            ll_mode: LL_HW_TRLP,
+            sn_nesn: 0,
+            last_anchor_us: next_due_us,
+            next_due_us,
+            established: false,
+            missed_events: 0,
+            unheard_us: 0,
+            tx_in_flight: 0,
+            local_terminate_reason: None,
+            tx_queue: TxQueue::new(),
+            enc_phase: CentralEncPhase::Plain,
+            ccm: None,
+            enc_rx_active: false,
+            enc_tx_active: false,
+            was_encrypted: false,
+            enc_prng,
+        })
+    }
+
+    /// Returns a reference to the underlying Link Layer [`ConnectionState`].
+    pub const fn state(&self) -> &ConnectionState {
+        &self.state
+    }
+
+    /// Returns `(tx_phy, rx_phy)` currently active on this connection.
+    pub const fn active_phy(&self) -> (BlePhy, BlePhy) {
+        (self.state.tx_phy, self.state.rx_phy)
+    }
+
+    /// Returns `true` once Link Layer AES-CCM encryption is active.
+    pub const fn is_encrypted(&self) -> bool {
+        matches!(self.enc_phase, CentralEncPhase::Encrypted)
+    }
+
+    /// Sets the `LL_VERSION_IND` identity advertised to the peripheral.
+    pub fn set_local_version(&mut self, version: VersionInfo) {
+        self.local_version = version;
+    }
+
+    /// Sets the 64-bit LE feature mask advertised in `LL_FEATURE_REQ`/`RSP`.
+    pub fn set_local_features(&mut self, features: u64) {
+        self.local_features = features;
+    }
+
+    /// Mixes extra hardware entropy into the `SKDm`/`IVm` generator.
+    pub fn stir_entropy(&mut self, entropy: u64) {
+        self.enc_prng ^= entropy;
+    }
+
+    fn next_rand_u64(&mut self) -> u64 {
+        let mut x = self.enc_prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.enc_prng = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Returns the number of free slots in the outgoing TX queue.
+    pub const fn tx_free_slots(&self) -> usize {
+        TX_QUEUE_DEPTH - self.tx_queue.len()
+    }
+
+    /// Enqueues an ACL Data Channel PDU fragment (`Llid::Start` or
+    /// `Llid::ContinueOrEmpty`) for transmission on the next connection event.
+    pub fn queue_acl(&mut self, llid: Llid, payload: &[u8]) -> Result<(), ConnError> {
+        if payload.len() > MAX_DATA_PAYLOAD {
+            return Err(ConnError::PayloadTooLong);
+        }
+        let mut slot = TxSlot::empty();
+        slot.llid = llid;
+        slot.is_acl = true;
+        slot.len = payload.len() as u8;
+        slot.data[..payload.len()].copy_from_slice(payload);
+        self.tx_queue.push(slot)
+    }
+
+    /// Enqueues an `LL_TERMINATE_IND` control PDU with the given HCI reason.
+    pub fn terminate(&mut self, reason: u8) -> Result<(), ConnError> {
+        self.local_terminate_reason = Some(reason);
+        self.queue_control(&LlControlPdu::TerminateInd { error_code: reason }, true, false)
+    }
+
+    /// Initiates a BLE 5.0 PHY update by sending `LL_PHY_REQ` to the peripheral.
+    pub fn request_phy(&mut self, tx_phys: u8, rx_phys: u8) -> Result<(), ConnError> {
+        let tx = if tx_phys == 0 { 0x07 } else { tx_phys & 0x07 };
+        let rx = if rx_phys == 0 { 0x07 } else { rx_phys & 0x07 };
+        self.state.preferred_tx_phys = tx;
+        self.state.preferred_rx_phys = rx;
+        self.queue_control(
+            &LlControlPdu::PhyReq {
+                tx_phys: tx,
+                rx_phys: rx,
+            },
+            false,
+            false,
+        )
+    }
+
+    /// Initiates Link Layer AES-CCM encryption (or key refresh if already
+    /// encrypted) using the given 16-byte Long Term Key (HCI LSB-first order),
+    /// 8-byte `rand`, and 16-bit `ediv`.
+    pub fn start_encryption(&mut self, ltk_le: &[u8; 16], rand: [u8; 8], ediv: u16) -> Result<(), ConnError> {
+        if matches!(self.enc_phase, CentralEncPhase::Encrypted) {
+            self.enc_phase = CentralEncPhase::WaitPauseEncRsp {
+                ltk_le: *ltk_le,
+                rand,
+                ediv,
+            };
+            self.queue_control(&LlControlPdu::PauseEncReq, false, false)
+        } else {
+            self.send_enc_req(*ltk_le, rand, ediv)
+        }
+    }
+
+    fn send_enc_req(&mut self, ltk_le: [u8; 16], rand: [u8; 8], ediv: u16) -> Result<(), ConnError> {
+        let skd_m = self.next_rand_u64().to_le_bytes();
+        let iv_m = (self.next_rand_u64() as u32).to_le_bytes();
+        self.enc_phase = CentralEncPhase::WaitEncRsp { ltk_le, skd_m, iv_m };
+        self.queue_control(
+            &LlControlPdu::EncReq {
+                rand,
+                ediv,
+                skd_m,
+                iv_m,
+            },
+            false,
+            true,
+        )
+    }
+
+    fn queue_control(
+        &mut self,
+        pdu: &LlControlPdu,
+        is_local_terminate: bool,
+        force_plain: bool,
+    ) -> Result<(), ConnError> {
+        let mut slot = TxSlot::empty();
+        slot.llid = Llid::Control;
+        slot.is_acl = false;
+        slot.is_local_terminate = is_local_terminate;
+        slot.force_plain = force_plain;
+        let len = pdu.encode(&mut slot.data).map_err(ConnError::InvalidParams)?;
+        slot.len = len as u8;
+        self.tx_queue.push(slot)
+    }
+
+    /// Processes one received Data Channel PDU from the peripheral.
+    fn process_rx_pdu<A: Aes128Block>(
+        &mut self,
+        hdr: DataHeader,
+        raw_payload: &[u8],
+        mut aes: Option<&mut A>,
+    ) -> Result<(Option<RxDataPdu>, Option<EncEvent>), ConnError> {
+        let mut plain_buf = [0u8; MAX_DATA_PAYLOAD];
+        let payload = if self.enc_rx_active && !raw_payload.is_empty() {
+            let (Some(ccm), Some(aes_ref)) = (self.ccm.as_mut(), aes.as_deref_mut()) else {
+                return Err(ConnError::MicFailure);
+            };
+            let n = ccm
+                .decrypt_pdu(aes_ref, hdr.encode()[0], raw_payload, &mut plain_buf)
+                .map_err(|_| ConnError::MicFailure)?;
+            &plain_buf[..n]
+        } else {
+            let n = raw_payload.len().min(MAX_DATA_PAYLOAD);
+            plain_buf[..n].copy_from_slice(&raw_payload[..n]);
+            &plain_buf[..n]
+        };
+
+        match hdr.llid {
+            Llid::Control => {
+                let Ok(ctrl) = LlControlPdu::parse(payload) else {
+                    return Ok((None, None));
+                };
+                match ctrl {
+                    LlControlPdu::EncRsp { skd_s, iv_s } => {
+                        if let CentralEncPhase::WaitEncRsp { ltk_le, skd_m, iv_m } = self.enc_phase {
+                            if let Some(aes) = aes {
+                                self.ccm = Some(BleCcm::new(aes, &ltk_le, &skd_m, &skd_s, &iv_m, &iv_s, false));
+                                // Core Spec Vol 6 Part B §5.1.3.1: peripheral sends LL_START_ENC_REQ
+                                // UNENCRYPTED, so keep enc_rx_active = false until it arrives.
+                                self.enc_phase = CentralEncPhase::WaitStartEncReq;
+                            } else {
+                                self.enc_phase = CentralEncPhase::Plain;
+                                return Ok((None, Some(EncEvent::Error(0x1A))));
+                            }
+                        }
+                        Ok((None, None))
+                    }
+                    LlControlPdu::StartEncReq => {
+                        if matches!(self.enc_phase, CentralEncPhase::WaitStartEncReq) {
+                            self.enc_tx_active = true;
+                            self.enc_rx_active = true;
+                            self.enc_phase = CentralEncPhase::WaitStartEncRsp;
+                            // Central sends LL_START_ENC_RSP ENCRYPTED.
+                            let _ = self.queue_control(&LlControlPdu::StartEncRsp, false, false);
+                        }
+                        Ok((None, None))
+                    }
+                    LlControlPdu::StartEncRsp => {
+                        if matches!(self.enc_phase, CentralEncPhase::WaitStartEncRsp) {
+                            self.enc_phase = CentralEncPhase::Encrypted;
+                            let ev = if self.was_encrypted {
+                                EncEvent::KeyRefreshed
+                            } else {
+                                self.was_encrypted = true;
+                                EncEvent::EncryptionChanged(true)
+                            };
+                            Ok((None, Some(ev)))
+                        } else {
+                            Ok((None, None))
+                        }
+                    }
+                    LlControlPdu::PauseEncRsp => {
+                        if let CentralEncPhase::WaitPauseEncRsp { ltk_le, rand, ediv } = self.enc_phase {
+                            self.enc_rx_active = false;
+                            self.enc_tx_active = false;
+                            self.ccm = None;
+                            // Core Spec Vol 6 Part B §5.1.3.2: central replies with plaintext LL_PAUSE_ENC_RSP,
+                            // then immediately starts encryption again with LL_ENC_REQ.
+                            let _ = self.queue_control(&LlControlPdu::PauseEncRsp, false, true);
+                            let _ = self.send_enc_req(ltk_le, rand, ediv);
+                        }
+                        Ok((None, None))
+                    }
+                    LlControlPdu::RejectInd { error_code } => {
+                        if !matches!(self.enc_phase, CentralEncPhase::Plain | CentralEncPhase::Encrypted) {
+                            self.enc_phase = CentralEncPhase::Plain;
+                            self.enc_rx_active = false;
+                            self.enc_tx_active = false;
+                            self.ccm = None;
+                            return Ok((None, Some(EncEvent::Error(error_code))));
+                        }
+                        Ok((None, None))
+                    }
+                    LlControlPdu::PhyReq { tx_phys, rx_phys } => {
+                        // Peripheral requested a PHY change: central chooses PHYs and issues LL_PHY_UPDATE_IND.
+                        self.issue_phy_update(rx_phys, tx_phys);
+                        Ok((None, None))
+                    }
+                    LlControlPdu::PhyRsp { tx_phys, rx_phys } => {
+                        // Peripheral replied to our LL_PHY_REQ: central issues LL_PHY_UPDATE_IND.
+                        self.issue_phy_update(rx_phys, tx_phys);
+                        Ok((None, None))
+                    }
+                    other => {
+                        if let Some(rsp) =
+                            self.state
+                                .handle_control_pdu(&other, self.local_version, self.local_features)
+                        {
+                            let _ = self.queue_control(&rsp, false, false);
+                        }
+                        Ok((None, None))
+                    }
+                }
+            }
+            Llid::Start | Llid::ContinueOrEmpty => {
+                if payload.is_empty() {
+                    return Ok((None, None));
+                }
+                let mut data = [0u8; MAX_DATA_PAYLOAD];
+                data[..payload.len()].copy_from_slice(payload);
+                Ok((
+                    Some(RxDataPdu {
+                        llid: hdr.llid,
+                        len: payload.len() as u8,
+                        data,
+                    }),
+                    None,
+                ))
+            }
+        }
+    }
+
+    fn issue_phy_update(&mut self, peer_rx_phys: u8, peer_tx_phys: u8) {
+        let m_to_s_mask = self.state.preferred_tx_phys & peer_rx_phys;
+        let s_to_m_mask = self.state.preferred_rx_phys & peer_tx_phys;
+        let new_tx = ll::choose_phy_from_mask(m_to_s_mask).unwrap_or(self.state.tx_phy);
+        let new_rx = ll::choose_phy_from_mask(s_to_m_mask).unwrap_or(self.state.rx_phy);
+        let m_to_s_phy = if new_tx == self.state.tx_phy {
+            0
+        } else {
+            new_tx.bitmask()
+        };
+        let s_to_m_phy = if new_rx == self.state.rx_phy {
+            0
+        } else {
+            new_rx.bitmask()
+        };
+        let instant = self.state.event_counter.wrapping_add(6);
+        if m_to_s_phy != 0 || s_to_m_phy != 0 {
+            self.state.schedule_phy_update(new_tx, new_rx, instant);
+        }
+        let _ = self.queue_control(
+            &LlControlPdu::PhyUpdateInd {
+                m_to_s_phy,
+                s_to_m_phy,
+                instant,
+            },
+            false,
+            false,
+        );
+    }
+
+    /// Runs one Central connection event using PHY6222 hardware `TRLP` mode
+    /// (without encryption). For AES-CCM encryption, use [`Self::run_event_with_aes`].
+    pub async fn run_event(&mut self, radio: &mut BleRadio<'_, Async>) -> Result<ConnEvent, ConnError> {
+        self.run_event_with_aes::<fn(&[u8; 16], &[u8; 16]) -> [u8; 16]>(radio, None)
+            .await
+    }
+
+    /// Runs one Central connection event using PHY6222 hardware `TRLP` mode
+    /// with optional AES-128 block cipher support for Link Layer AES-CCM encryption.
+    pub async fn run_event_with_aes<A: Aes128Block>(
+        &mut self,
+        radio: &mut BleRadio<'_, Async>,
+        mut aes: Option<&mut A>,
+    ) -> Result<ConnEvent, ConnError> {
+        let interval_us = u32::from(self.state.interval) * 1_250;
+        let supervision_us = u32::from(self.state.timeout) * 10_000;
+        let event_counter = self.state.event_counter;
+        let (ble_ch, rf_ch) = self.state.step_event();
+        let phy_updated = self.state.phy_updated_this_event;
+        let active_phy = self.state.tx_phy;
+
+        let loop_timeout_us = interval_us.saturating_sub(1_200).clamp(1_500, 12_000);
+
+        wait_until_fine_time(self.next_due_us).await;
+
+        bbll_stop();
+        radio.set_phy(active_phy);
+        BLE_IRQ.clear();
+
+        let _cleanup = OnDrop::new(|| {
+            bbll_stop();
+            unsafe {
+                ll_hw_set_irq(0);
+                ll_hw_clr_irq();
+            }
+            BLE_IRQ.clear();
+        });
+
+        if self.enc_tx_active
+            && let (Some(ccm), Some(aes_ref)) = (self.ccm.as_mut(), aes.as_deref_mut())
+        {
+            for idx in 0..self.tx_queue.len() {
+                if let Some(slot) = self.tx_queue.get_mut(idx) {
+                    slot.encrypt_in_place(ccm, aes_ref);
+                }
+            }
+        }
+
+        let tx_num = unsafe {
+            set_crc_seed(self.state.crc_init);
+            set_access_address(self.state.access_address);
+            apply_channel_regs_for_phy(rf_ch, active_phy.is_2m());
+            set_whiten_seed(u32::from(ble_ch));
+            set_max_length(0xFF);
+            ll_hw_rst_rfifo();
+            ll_hw_rst_tfifo();
+            ll_hw_ign_rfifo(LL_HW_IGN_ALL);
+
+            let mut count = 0u8;
+            if self.ll_mode == LL_HW_TRLP_EMPT || self.tx_queue.len() == 0 {
+                write_volatile(LL_HW_TFIFO, 0x0000_0001);
+                count += 1;
+            }
+            let mut idx = 0usize;
+            while count < MAX_PKTS_PER_EVENT {
+                let Some(slot) = self.tx_queue.get(idx) else {
+                    break;
+                };
+                slot.write_to_tfifo();
+                count += 1;
+                idx += 1;
+            }
+            count
+        };
+
+        let anchor_us = fine_time() & FINE_TIME_MASK;
+        unsafe {
+            ll_hw_set_rx_timeout_1st(450);
+            ll_hw_set_rx_timeout(450);
+            ll_hw_set_loop_timeout(loop_timeout_us);
+            ll_hw_set_loop_nack_num(4);
+            ll_hw_set_trlp(self.sn_nesn, tx_num, MAX_PKTS_PER_EVENT, 1);
+            ll_hw_clr_irq();
+            ll_hw_set_irq(LIRQ_MD);
+            ll_hw_trigger();
+        }
+
+        let irq = wait_bb_irq().await;
+        core::mem::forget(_cleanup);
+
+        let mut tx_ack = 0u8;
+        let mut rx_rec = 0u8;
+        let mut new_sn_nesn = self.sn_nesn;
+        let next_mode = unsafe { ll_hw_update(self.ll_mode, &mut tx_ack, &mut rx_rec, &mut new_sn_nesn) };
+        self.ll_mode = next_mode;
+        self.sn_nesn = new_sn_nesn;
+
+        let (acked_acl_pkts, acked_local_term) = self.tx_queue.pop_acked(usize::from(tx_ack));
+        self.tx_in_flight = self.tx_queue.len().min(usize::from(MAX_PKTS_PER_EVENT)) as u8;
+
+        let synced = (irq & (LIRQ_RD | LIRQ_COK)) != 0;
+        self.last_anchor_us = anchor_us;
+        if synced {
+            self.established = true;
+            self.missed_events = 0;
+            self.unheard_us = 0;
+        } else {
+            self.missed_events = self.missed_events.saturating_add(1);
+            self.unheard_us = self.unheard_us.saturating_add(interval_us);
+        }
+
+        let next_interval_us = u32::from(self.state.interval) * 1_250;
+        self.next_due_us = self.last_anchor_us.wrapping_add(next_interval_us) & FINE_TIME_MASK;
+
+        let mut rx_pdus: [Option<RxDataPdu>; MAX_RX_PER_EVENT] = [None; MAX_RX_PER_EVENT];
+        let mut rx_count = 0usize;
+        let mut enc_event = None;
+        let to_read = usize::from(rx_rec).min(MAX_RX_PER_EVENT * 2);
+        for _ in 0..to_read {
+            let Some((hdr, len, buf)) = read_data_rfifo_pkt() else {
+                break;
+            };
+            let (acl, ev) = self.process_rx_pdu(hdr, &buf[..usize::from(len)], aes.as_deref_mut())?;
+            if ev.is_some() {
+                enc_event = ev;
+            }
+            if let Some(pdu) = acl
+                && rx_count < MAX_RX_PER_EVENT
+            {
+                rx_pdus[rx_count] = Some(pdu);
+                rx_count += 1;
+            }
+        }
+
+        if let Some(reason) = self.state.terminated_reason {
+            return Err(ConnError::Terminated(reason));
+        }
+        if acked_local_term {
+            return Err(ConnError::Terminated(self.local_terminate_reason.unwrap_or(0x16)));
+        }
+        if !self.established && self.missed_events >= 6 {
+            return Err(ConnError::SupervisionTimeout(0x3E));
+        }
+        if self.established && self.unheard_us >= supervision_us {
+            return Err(ConnError::SupervisionTimeout(0x08));
+        }
+
+        Ok(ConnEvent {
+            channel: ble_ch,
+            event_counter,
+            synced,
+            acked_acl_pkts,
+            phy_updated,
+            enc_event,
+            rx_pdus,
+            rx_count,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_next_tx_wire<A: Aes128Block>(&mut self, aes: Option<&mut A>) -> Option<TxWirePdu> {
+        if self.tx_queue.len() == 0 {
+            return None;
+        }
+        if self.enc_tx_active
+            && let (Some(ccm), Some(aes_ref)) = (self.ccm.as_mut(), aes)
+            && let Some(slot) = self.tx_queue.get_mut(0)
+        {
+            slot.encrypt_in_place(ccm, aes_ref);
+        }
+        let slot = *self.tx_queue.get(0)?;
+        let (acked_acl, acked_term) = self.tx_queue.pop_acked(1);
+        let hdr = DataHeader {
+            llid: slot.llid,
+            nesn: self.state.nesn,
+            sn: self.state.sn,
+            md: self.tx_queue.len() > 0,
+            len: slot.len,
+        };
+        let term = if acked_term {
+            Some(self.local_terminate_reason.unwrap_or(0x16))
+        } else {
+            None
+        };
+        Some((hdr, slot.len, slot.data, acked_acl > 0, term))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_rx_wire<A: Aes128Block>(
+        &mut self,
+        hdr: DataHeader,
+        raw_payload: &[u8],
+        aes: Option<&mut A>,
+    ) -> Result<(Option<RxDataPdu>, Option<EncEvent>), ConnError> {
+        let out = self.process_rx_pdu(hdr, raw_payload, aes)?;
+        if let Some(reason) = self.state.terminated_reason {
+            return Err(ConnError::Terminated(reason));
+        }
+        Ok(out)
+    }
 }
 
 fn read_data_rfifo_pkt() -> Option<(DataHeader, u8, [u8; MAX_WIRE_PAYLOAD])> {
@@ -1161,5 +1774,101 @@ mod tests {
         conn.state.step_event(); // event 2 == instant!
         assert_eq!(conn.active_phy(), (BlePhy::Le2M, BlePhy::Le2M));
         assert_eq!(conn.state.phy_updated_this_event, Some((BlePhy::Le2M, BlePhy::Le2M)));
+    }
+
+    #[test]
+    fn central_and_peripheral_complete_encryption_key_refresh_acl_and_phy_update() {
+        let ind = ll::ConnectInd {
+            init_addr: [0x11; 6],
+            init_random: true,
+            adv_addr: [0x22; 6],
+            adv_random: true,
+            ch_sel_2: true,
+            access_address: ll::generate_access_address(0xCAFE_BABE),
+            crc_init: 0x55_AA33,
+            win_size: 2,
+            win_offset: 2,
+            interval: 24,
+            latency: 0,
+            timeout: 100,
+            channel_map: ll::ChannelMap::all(),
+            hop: 7,
+            sca: 0,
+        };
+        let mut central = CentralConn::new(&ind, 500).unwrap();
+        let mut periph = PeripheralConn::new(&ind, 500).unwrap();
+        let mut aes: fn(&[u8; 16], &[u8; 16]) -> [u8; 16] = super::super::ccm::test_aes::encrypt_block;
+        let ltk1 = [0x42; 16];
+        let ltk2 = [0x84; 16];
+
+        let pump = |c: &mut CentralConn,
+                    p: &mut PeripheralConn,
+                    aes: &mut fn(&[u8; 16], &[u8; 16]) -> [u8; 16],
+                    active_ltk: &[u8; 16]|
+         -> (Option<EncEvent>, Option<EncEvent>, Option<RxDataPdu>, Option<RxDataPdu>) {
+            let (mut c_ev, mut p_ev, mut c_rx, mut p_rx) = (None, None, None, None);
+            for _ in 0..16 {
+                let mut moved = false;
+                if let Some((hdr, len, data, _, _)) = c.take_next_tx_wire(Some(aes)) {
+                    moved = true;
+                    let (acl, ev) = p.deliver_rx_wire(hdr, &data[..usize::from(len)], Some(aes)).unwrap();
+                    if acl.is_some() {
+                        p_rx = acl;
+                    }
+                    if let Some(e) = ev {
+                        if matches!(e, EncEvent::LtkRequest { .. }) {
+                            p.supply_ltk(aes, active_ltk).unwrap();
+                        } else {
+                            p_ev = Some(e);
+                        }
+                    }
+                }
+                if let Some((hdr, len, data, _, _)) = p.take_next_tx_wire(Some(aes)) {
+                    moved = true;
+                    let (acl, ev) = c.deliver_rx_wire(hdr, &data[..usize::from(len)], Some(aes)).unwrap();
+                    if acl.is_some() {
+                        c_rx = acl;
+                    }
+                    if ev.is_some() {
+                        c_ev = ev;
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+            (c_ev, p_ev, c_rx, p_rx)
+        };
+
+        // 1. Initial encryption start (Central -> Peripheral)
+        central.start_encryption(&ltk1, [0; 8], 0).unwrap();
+        let (c_ev, p_ev, _, _) = pump(&mut central, &mut periph, &mut aes, &ltk1);
+        assert_eq!(c_ev, Some(EncEvent::EncryptionChanged(true)));
+        assert_eq!(p_ev, Some(EncEvent::EncryptionChanged(true)));
+        assert!(central.is_encrypted());
+        assert!(periph.is_encrypted());
+
+        // 2. Bidirectional encrypted ACL data
+        central.queue_acl(Llid::Start, b"hello-periph").unwrap();
+        periph.queue_acl(Llid::Start, b"hello-central").unwrap();
+        let (_, _, c_rx, p_rx) = pump(&mut central, &mut periph, &mut aes, &ltk1);
+        assert_eq!(p_rx.unwrap().payload(), b"hello-periph");
+        assert_eq!(c_rx.unwrap().payload(), b"hello-central");
+
+        // 3. Key refresh (LL_PAUSE_ENC_REQ -> LL_PAUSE_ENC_RSP -> LL_ENC_REQ -> encrypted again)
+        central.start_encryption(&ltk2, [1; 8], 0x1234).unwrap();
+        let (c_ev, p_ev, _, _) = pump(&mut central, &mut periph, &mut aes, &ltk2);
+        assert_eq!(c_ev, Some(EncEvent::KeyRefreshed));
+        assert_eq!(p_ev, Some(EncEvent::KeyRefreshed));
+
+        // 4. Central-initiated PHY update to 2M over encrypted link!
+        central.request_phy(0x02, 0x02).unwrap();
+        let _ = pump(&mut central, &mut periph, &mut aes, &ltk2);
+        for _ in 0..7 {
+            central.state.step_event();
+            periph.state.step_event();
+        }
+        assert_eq!(central.active_phy(), (BlePhy::Le2M, BlePhy::Le2M));
+        assert_eq!(periph.active_phy(), (BlePhy::Le2M, BlePhy::Le2M));
     }
 }

@@ -25,6 +25,7 @@ PROVIDE(ll_hw_set_srx = 0x000112a5);
 PROVIDE(ll_hw_set_stx = 0x000112b9);
 PROVIDE(ll_hw_set_trx = 0x000113c9);
 PROVIDE(ll_hw_set_rtx = 0x00011265);
+PROVIDE(ll_hw_set_trlp = 0x00011381);
 PROVIDE(ll_hw_set_rtlp = 0x000111cd);
 PROVIDE(ll_hw_set_rtlp_1st = 0x0001121d);
 PROVIDE(ll_hw_set_rx_timeout = 0x00011279);
