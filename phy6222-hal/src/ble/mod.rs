@@ -18,6 +18,7 @@
 //! ble.advertise_all(&pdu).unwrap();
 //! ```
 
+pub mod bond;
 pub mod ccm;
 pub mod conn;
 #[cfg(feature = "ble-hci")]
