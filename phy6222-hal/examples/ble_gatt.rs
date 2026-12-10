@@ -19,11 +19,17 @@ use embassy_futures::select::{Either, select};
 use embassy_time::Timer;
 use phy6222_hal::adc::{self, Adc};
 use phy6222_hal::aes::Aes;
+use phy6222_hal::ble::bond::{BondRecord, BondStore};
 use phy6222_hal::ble::hci::{PhyHciRunner, PhyHciState};
 use phy6222_hal::ble::{self, Async, BleRadio};
+use phy6222_hal::flash::Flash;
 use phy6222_hal::gpio::{Level, Output};
 use phy6222_hal::{bind_interrupts, sys};
 use trouble_host::prelude::*;
+
+/// Top two 4 KB sectors of the 512 KB SPI NOR flash reserved for `BondStore`.
+const BOND_SECTOR_A: u32 = 0x07_E000;
+const BOND_SECTOR_B: u32 = 0x07_F000;
 
 bind_interrupts!(struct Irqs {
     BB => ble::InterruptHandler;
@@ -67,6 +73,41 @@ fn vdd_to_percent(mv: u16) -> u8 {
     ((u32::from(clamped - 2_000) * 100) / 1_000) as u8
 }
 
+fn bond_from_record(rec: &BondRecord) -> BondInformation {
+    let kind = if rec.addr_kind & 1 != 0 {
+        AddrKind::RANDOM
+    } else {
+        AddrKind::PUBLIC
+    };
+    let identity = Identity {
+        addr: Address::new(kind, BdAddr::new(rec.addr)),
+        irk: rec.irk.and_then(IdentityResolvingKey::from_le_bytes),
+    };
+    let sec = match rec.security_level {
+        2 => SecurityLevel::EncryptedAuthenticated,
+        1 => SecurityLevel::Encrypted,
+        _ => SecurityLevel::NoEncryption,
+    };
+    BondInformation::new(identity, LongTermKey::from_le_bytes(rec.ltk), sec, rec.is_bonded)
+}
+
+fn record_from_bond(bond: &BondInformation) -> BondRecord {
+    let sec = match bond.security_level {
+        SecurityLevel::EncryptedAuthenticated => 2,
+        SecurityLevel::Encrypted => 1,
+        SecurityLevel::NoEncryption => 0,
+    };
+    let mut rec = BondRecord::new_lesc(
+        bond.identity.addr.kind.into_inner(),
+        bond.identity.addr.addr.into_inner(),
+        bond.ltk.to_le_bytes(),
+        bond.identity.irk.map(|k| k.0.get().to_le_bytes()),
+        sec,
+    );
+    rec.is_bonded = bond.is_bonded;
+    rec
+}
+
 #[embassy_executor::main(entry = "phy6222_hal::entry")]
 async fn main(spawner: Spawner) {
     let p = phy6222_hal::init(Default::default());
@@ -82,11 +123,19 @@ async fn main(spawner: Spawner) {
     let (transport, phy_runner) = HCI_STATE.split(mac);
     spawner.spawn(ble_controller_task(phy_runner, radio, aes).unwrap());
 
+    let mut bond_store = BondStore::open(Flash::new(p.FLASH), BOND_SECTOR_A, BOND_SECTOR_B).ok();
+
     let controller: ExternalController<_, 4> = ExternalController::new(transport);
-    let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
+    let mut resources: HostResources<DefaultPacketPool, 1, 2, 1, 8> = HostResources::new();
     let stack = trouble_host::new(controller, &mut resources)
         .set_random_address(Address::random(mac))
+        .set_io_capabilities(IoCapabilities::NoInputNoOutput)
         .build();
+    if let Some(store) = bond_store.as_ref() {
+        for rec in store.iter() {
+            let _ = stack.add_bond_information(bond_from_record(rec));
+        }
+    }
     let mut runner = stack.runner();
     let mut peripheral = stack.peripheral();
 
@@ -128,6 +177,7 @@ async fn main(spawner: Spawner) {
             let Ok(conn) = advertiser.accept().await else {
                 continue;
             };
+            let _ = conn.set_bondable(true);
             let Ok(gatt_conn) = conn.with_attribute_server(&server) else {
                 continue;
             };
@@ -135,6 +185,11 @@ async fn main(spawner: Spawner) {
             loop {
                 match select(gatt_conn.next(), Timer::after_secs(5)).await {
                     Either::First(GattConnectionEvent::Disconnected { .. }) => break,
+                    Either::First(GattConnectionEvent::PairingComplete { bond: Some(bond), .. }) => {
+                        if let Some(store) = bond_store.as_mut() {
+                            let _ = store.upsert(record_from_bond(&bond));
+                        }
+                    }
                     Either::First(GattConnectionEvent::Gatt { event }) => {
                         if let GattEvent::Write(ref w) = event
                             && w.handle() == server.led.state.handle

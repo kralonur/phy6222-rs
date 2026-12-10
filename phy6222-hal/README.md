@@ -16,7 +16,7 @@ are bound at compile time with `bind_interrupts!`.
 | `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
 | `uart`   | `BufferedUart` + `split()` (UART0/UART1): static RX ring, IRQ RX/TX, `embedded-io(-async)` | Proven live on a smart scale |
 | `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
-| `ble`    | Blocking & async BLE 1M/2M/Coded (S=2/S=8) PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control + PHY/encryption handshake), AES-CCM (`ble::ccm` backed by hardware `Aes`), hardware `RTLP` peripheral connection engine (`ble::conn`), and `bt-hci` `Transport` (`ble::hci`, end-to-end verified with `trouble-host` 0.8 GATT server) | Compile & unit-tested; needs devboard validation |
+| `ble`    | Blocking & async BLE 1M/2M/Coded (S=2/S=8) PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, initiator (`CONNECT_IND`), Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control + PHY/encryption handshake), AES-CCM (`ble::ccm` backed by hardware `Aes`), dual-sector power-loss-safe flash bond store (`ble::bond`), hardware `RTLP`/`TRLP` Peripheral & Central connection engines (`ble::conn`), and dual-role `bt-hci` `Transport` (`ble::hci`, end-to-end verified with `trouble-host` 0.8 GATT Server + Central GATT Client + LESC pairing/bonding) | Compile & unit-tested; needs devboard validation |
 | `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits | Proven live on a smart scale (NV counters & resumable OTA) |
 | `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
 | `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
@@ -93,7 +93,8 @@ Examples:
 - [self_test](examples/self_test.rs): AES known-answer vector, SRAM DMA copy/fill (byte & u32), and TIM6 alongside Embassy time
 - [input_hid](examples/input_hid.rs): async KSCAN key matrix + QDEC rotary encoder + scannable BLE 1M advertising (`SCAN_REQ`/`SCAN_RSP`)
 - [ble_peripheral](examples/ble_peripheral.rs): connectable BLE peripheral (`ADV_IND` + `PeripheralConn` hardware `RTLP` loop; with `--features ble-hci,xip`, `bt-hci` `ExternalController` running from XIP flash)
-- [ble_gatt](examples/ble_gatt.rs): full `trouble-host` 0.8 BLE 5.0 GATT Server (Battery Service with ADC VDD notifications + custom LED control service + hardware AES-CCM), executing from XIP flash (`--features ble-hci,xip`)
+- [ble_gatt](examples/ble_gatt.rs): full `trouble-host` 0.8 BLE 5.0 GATT Server (Battery Service with ADC VDD notifications + custom LED control service + LESC pairing/bonding persisted via `ble::bond::BondStore` + hardware AES-CCM), executing from XIP flash (`--features ble-hci,xip`)
+- [ble_central](examples/ble_central.rs): full `trouble-host` 0.8 BLE 5.0 Central + GATT Client + LESC pairing/bonding (`ble::bond::BondStore`), connecting to `ble_gatt`, reading Battery Level, and toggling the remote LED, executing from XIP flash (`--features ble-hci,xip`)
 
 ## Driver constraints
 
@@ -131,7 +132,7 @@ one-hot encoded MAC at `0x900` (all optional).
 
 ## Not yet covered
 
-- BLE Central / initiator connection role and BLE 5.x Extended Advertising (`ADV_EXT_IND`).
+- BLE 5.x Extended Advertising (`ADV_EXT_IND`).
 - SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
 - Peripheral/async DMA, voice/DMIC, I²C/SPI slave.
 
