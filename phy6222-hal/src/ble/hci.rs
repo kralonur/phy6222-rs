@@ -15,9 +15,12 @@
 //!
 //! Enabled via `--features ble-hci`.
 
-use super::conn::{ConnError, DEFAULT_LL_FEATURES, MAX_DATA_PAYLOAD, PeripheralConn, RxDataPdu, TX_QUEUE_DEPTH};
+use super::ccm::{Aes128Block, reverse_16};
+use super::conn::{
+    ConnError, DEFAULT_LL_FEATURES, EncEvent, MAX_DATA_PAYLOAD, PeripheralConn, RxDataPdu, TX_QUEUE_DEPTH,
+};
 use super::ll::{ConnectInd, Llid, VersionInfo};
-use super::{AdvChannel, AdvEvent, AdvPdu, Async, BleRadio, MAX_ADV_DATA_LEN, PduType, RxPacket};
+use super::{AdvChannel, AdvEvent, AdvPdu, Async, BlePhy, BleRadio, MAX_ADV_DATA_LEN, PduType, RxPacket};
 use bt_hci::transport::{PacketKind, PacketToController, PacketToHost, Transport};
 use core::future::{Future, poll_fn};
 use core::pin::pin;
@@ -38,12 +41,15 @@ const CHANNEL_DEPTH: usize = 6;
 const OP_DISCONNECT: u16 = 0x0406;
 const OP_SET_EVENT_MASK: u16 = 0x0C01;
 const OP_RESET: u16 = 0x0C03;
+const OP_SET_C2H_FLOW_CTRL: u16 = 0x0C31;
+const OP_HOST_BUFFER_SIZE: u16 = 0x0C33;
 const OP_SET_EVENT_MASK_PAGE2: u16 = 0x0C63;
 const OP_READ_LOCAL_VERSION: u16 = 0x1001;
 const OP_READ_LOCAL_COMMANDS: u16 = 0x1002;
 const OP_READ_LOCAL_FEATURES: u16 = 0x1003;
 const OP_READ_BUFFER_SIZE: u16 = 0x1005;
 const OP_READ_BD_ADDR: u16 = 0x1009;
+const OP_READ_RSSI: u16 = 0x1405;
 const OP_LE_SET_EVENT_MASK: u16 = 0x2001;
 const OP_LE_READ_BUFFER_SIZE: u16 = 0x2002;
 const OP_LE_READ_LOCAL_FEATURES: u16 = 0x2003;
@@ -57,21 +63,32 @@ const OP_LE_SET_SCAN_PARAMS: u16 = 0x200B;
 const OP_LE_SET_SCAN_ENABLE: u16 = 0x200C;
 const OP_LE_READ_ACCEPT_LIST_SIZE: u16 = 0x200F;
 const OP_LE_CLEAR_ACCEPT_LIST: u16 = 0x2010;
+const OP_LE_ADD_ACCEPT_LIST: u16 = 0x2011;
+const OP_LE_ENCRYPT: u16 = 0x2017;
 const OP_LE_RAND: u16 = 0x2018;
+const OP_LE_LTK_REQ_REPLY: u16 = 0x201A;
+const OP_LE_LTK_REQ_NEG_REPLY: u16 = 0x201B;
 const OP_LE_READ_SUPPORTED_STATES: u16 = 0x201C;
+const OP_LE_SET_DATA_LENGTH: u16 = 0x2022;
 const OP_LE_READ_DEFAULT_DATA_LEN: u16 = 0x2023;
 const OP_LE_WRITE_DEFAULT_DATA_LEN: u16 = 0x2024;
 const OP_LE_READ_MAX_DATA_LEN: u16 = 0x202F;
+const OP_LE_READ_PHY: u16 = 0x2030;
 const OP_LE_SET_DEFAULT_PHY: u16 = 0x2031;
+const OP_LE_SET_PHY: u16 = 0x2032;
 
 // Standard HCI Event Codes
 const EVT_DISCONNECTION_COMPLETE: u8 = 0x05;
+const EVT_ENCRYPTION_CHANGE: u8 = 0x08;
 const EVT_COMMAND_COMPLETE: u8 = 0x0E;
 const EVT_COMMAND_STATUS: u8 = 0x0F;
 const EVT_NUM_COMPLETED_PACKETS: u8 = 0x13;
+const EVT_ENCRYPTION_KEY_REFRESH_COMPLETE: u8 = 0x30;
 const EVT_LE_META: u8 = 0x3E;
 const LE_SUBEVT_CONN_COMPLETE: u8 = 0x01;
 const LE_SUBEVT_ADV_REPORT: u8 = 0x02;
+const LE_SUBEVT_LTK_REQUEST: u8 = 0x05;
+const LE_SUBEVT_PHY_UPDATE_COMPLETE: u8 = 0x0C;
 
 // HCI Error / Status Codes
 const STATUS_SUCCESS: u8 = 0x00;
@@ -225,6 +242,44 @@ impl HciFrame {
         Self::event(EVT_NUM_COMPLETED_PACKETS, &p)
     }
 
+    /// Builds an HCI `Encryption Change` event (`0x08`).
+    pub fn encryption_change(handle: u16, status: u8, enabled: bool) -> Self {
+        let mut p = [0u8; 4];
+        p[0] = status;
+        p[1..3].copy_from_slice(&handle.to_le_bytes());
+        p[3] = u8::from(enabled);
+        Self::event(EVT_ENCRYPTION_CHANGE, &p)
+    }
+
+    /// Builds an HCI `Encryption Key Refresh Complete` event (`0x30`).
+    pub fn encryption_key_refresh_complete(handle: u16, status: u8) -> Self {
+        let mut p = [0u8; 3];
+        p[0] = status;
+        p[1..3].copy_from_slice(&handle.to_le_bytes());
+        Self::event(EVT_ENCRYPTION_KEY_REFRESH_COMPLETE, &p)
+    }
+
+    /// Builds an HCI `LE Long Term Key Request` meta event (`0x3E`, subevent `0x05`).
+    pub fn le_ltk_request(handle: u16, rand: [u8; 8], ediv: u16) -> Self {
+        let mut p = [0u8; 13];
+        p[0] = LE_SUBEVT_LTK_REQUEST;
+        p[1..3].copy_from_slice(&handle.to_le_bytes());
+        p[3..11].copy_from_slice(&rand);
+        p[11..13].copy_from_slice(&ediv.to_le_bytes());
+        Self::event(EVT_LE_META, &p)
+    }
+
+    /// Builds an HCI `LE PHY Update Complete` meta event (`0x3E`, subevent `0x0C`).
+    pub fn le_phy_update_complete(handle: u16, status: u8, tx_phy: BlePhy, rx_phy: BlePhy) -> Self {
+        let mut p = [0u8; 6];
+        p[0] = LE_SUBEVT_PHY_UPDATE_COMPLETE;
+        p[1] = status;
+        p[2..4].copy_from_slice(&handle.to_le_bytes());
+        p[4] = tx_phy.hci_code();
+        p[5] = rx_phy.hci_code();
+        Self::event(EVT_LE_META, &p)
+    }
+
     /// Builds an HCI `LE Advertising Report` event (`0x3E`, subevent `0x02`) from a scanned packet.
     pub fn le_advertising_report(pkt: &RxPacket) -> Option<Self> {
         let addr = pkt.addr()?;
@@ -279,6 +334,17 @@ pub enum HciAction {
     Disconnect(u8),
     /// Drop any active connection and reset radio state (`HCI_Reset`).
     Reset,
+    /// Request a BLE 5.0 PHY update (`LL_PHY_REQ`) on the active connection.
+    SetPhy {
+        /// Preferred TX PHYs bitmask (`0x01`=1M, `0x02`=2M, `0x04`=Coded).
+        tx_phys: u8,
+        /// Preferred RX PHYs bitmask.
+        rx_phys: u8,
+    },
+    /// Host supplied an LTK in response to `LE_Long_Term_Key_Request` (LSB first).
+    LtkReply([u8; 16]),
+    /// Host rejected `LE_Long_Term_Key_Request` (no matching LTK).
+    LtkNegReply,
 }
 
 /// Pure-Rust BLE Peripheral HCI command processor and state container.
@@ -309,6 +375,10 @@ pub struct HciCore {
     pub scan_enabled: bool,
     /// Active peripheral connection handle, if connected.
     pub conn_handle: Option<u16>,
+    /// Active connection `(tx_phy, rx_phy)` reported by `LE_Read_PHY`.
+    pub active_phy: (BlePhy, BlePhy),
+    /// Last measured RSSI (dBm) for the active connection (`Read_RSSI`).
+    pub last_rssi_dbm: i8,
     /// Local version metadata reported in `ReadLocalVersionInformation`.
     pub version: VersionInfo,
     prng_state: u64,
@@ -334,6 +404,8 @@ impl HciCore {
             scan_rsp_len: 0,
             scan_enabled: false,
             conn_handle: None,
+            active_phy: (BlePhy::Le1M, BlePhy::Le1M),
+            last_rssi_dbm: -60,
             version: VersionInfo::default(),
             prng_state: seed ^ 0x9E37_79B9_7F4A_7C15,
         }
@@ -365,6 +437,17 @@ impl HciCore {
     /// Processes a raw HCI Command frame (`opcode_lo, opcode_hi, plen, params...`)
     /// and returns `(reply_event, action)`.
     pub fn handle_command(&mut self, raw: &[u8], rand_u64: impl FnOnce() -> u64) -> (HciFrame, HciAction) {
+        self.handle_command_with_aes::<fn(&[u8; 16], &[u8; 16]) -> [u8; 16]>(raw, rand_u64, None)
+    }
+
+    /// Processes a raw HCI Command frame with optional AES-128 block cipher
+    /// support (enabling `LE_Encrypt`).
+    pub fn handle_command_with_aes<A: Aes128Block>(
+        &mut self,
+        raw: &[u8],
+        rand_u64: impl FnOnce() -> u64,
+        aes: Option<&mut A>,
+    ) -> (HciFrame, HciAction) {
         if raw.len() < 3 {
             return (HciFrame::cmd_complete(0, STATUS_INVALID_PARAMS, &[]), HciAction::None);
         }
@@ -383,6 +466,7 @@ impl HciCore {
                 self.adv_enabled = false;
                 self.scan_enabled = false;
                 self.conn_handle = None;
+                self.active_phy = (BlePhy::Le1M, BlePhy::Le1M);
                 self.adv_data_len = 0;
                 self.scan_rsp_len = 0;
                 self.own_addr_random = false;
@@ -392,9 +476,12 @@ impl HciCore {
                 (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[]), HciAction::Reset)
             }
             OP_SET_EVENT_MASK
+            | OP_SET_C2H_FLOW_CTRL
+            | OP_HOST_BUFFER_SIZE
             | OP_SET_EVENT_MASK_PAGE2
             | OP_LE_SET_EVENT_MASK
             | OP_LE_CLEAR_ACCEPT_LIST
+            | OP_LE_ADD_ACCEPT_LIST
             | OP_LE_WRITE_DEFAULT_DATA_LEN
             | OP_LE_SET_DEFAULT_PHY => (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[]), HciAction::None),
 
@@ -451,6 +538,28 @@ impl HciCore {
                 HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &self.bd_addr),
                 HciAction::None,
             ),
+            OP_READ_RSSI => {
+                if p.len() != 2 {
+                    return (
+                        HciFrame::cmd_complete(opcode, STATUS_INVALID_PARAMS, &[]),
+                        HciAction::None,
+                    );
+                }
+                let handle = u16::from_le_bytes([p[0], p[1]]) & 0x0FFF;
+                if self.conn_handle == Some(handle) {
+                    let mut ret = [0u8; 3];
+                    ret[0..2].copy_from_slice(&handle.to_le_bytes());
+                    ret[2] = self.last_rssi_dbm as u8;
+                    (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &ret), HciAction::None)
+                } else {
+                    let mut ret = [0u8; 3];
+                    ret[0..2].copy_from_slice(&handle.to_le_bytes());
+                    (
+                        HciFrame::cmd_complete(opcode, STATUS_UNKNOWN_CONN_ID, &ret),
+                        HciAction::None,
+                    )
+                }
+            }
             OP_LE_READ_BUFFER_SIZE => {
                 let mut ret = [0u8; 3];
                 ret[0..2].copy_from_slice(&(MAX_DATA_PAYLOAD as u16).to_le_bytes());
@@ -540,6 +649,25 @@ impl HciCore {
                 (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[]), HciAction::None)
             }
             OP_LE_READ_ACCEPT_LIST_SIZE => (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[1]), HciAction::None),
+            OP_LE_ENCRYPT => {
+                if p.len() != 32 {
+                    return (
+                        HciFrame::cmd_complete(opcode, STATUS_INVALID_PARAMS, &[]),
+                        HciAction::None,
+                    );
+                }
+                if let Some(aes) = aes {
+                    let mut key_le = [0u8; 16];
+                    let mut pt_le = [0u8; 16];
+                    key_le.copy_from_slice(&p[0..16]);
+                    pt_le.copy_from_slice(&p[16..32]);
+                    let ct_be = aes.encrypt_block(&reverse_16(&key_le), &reverse_16(&pt_le));
+                    let ct_le = reverse_16(&ct_be);
+                    (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &ct_le), HciAction::None)
+                } else {
+                    (HciFrame::cmd_complete(opcode, STATUS_UNKNOWN_CMD, &[]), HciAction::None)
+                }
+            }
             OP_LE_RAND => {
                 self.prng_state ^= rand_u64();
                 // xorshift64* mixing
@@ -553,6 +681,102 @@ impl HciCore {
                     HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &out.to_le_bytes()),
                     HciAction::None,
                 )
+            }
+            OP_LE_LTK_REQ_REPLY => {
+                if p.len() != 18 {
+                    return (
+                        HciFrame::cmd_complete(opcode, STATUS_INVALID_PARAMS, &[]),
+                        HciAction::None,
+                    );
+                }
+                let handle = u16::from_le_bytes([p[0], p[1]]) & 0x0FFF;
+                if self.conn_handle == Some(handle) {
+                    let mut ltk = [0u8; 16];
+                    ltk.copy_from_slice(&p[2..18]);
+                    (
+                        HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &handle.to_le_bytes()),
+                        HciAction::LtkReply(ltk),
+                    )
+                } else {
+                    (
+                        HciFrame::cmd_complete(opcode, STATUS_UNKNOWN_CONN_ID, &handle.to_le_bytes()),
+                        HciAction::None,
+                    )
+                }
+            }
+            OP_LE_LTK_REQ_NEG_REPLY => {
+                if p.len() != 2 {
+                    return (
+                        HciFrame::cmd_complete(opcode, STATUS_INVALID_PARAMS, &[]),
+                        HciAction::None,
+                    );
+                }
+                let handle = u16::from_le_bytes([p[0], p[1]]) & 0x0FFF;
+                if self.conn_handle == Some(handle) {
+                    (
+                        HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &handle.to_le_bytes()),
+                        HciAction::LtkNegReply,
+                    )
+                } else {
+                    (
+                        HciFrame::cmd_complete(opcode, STATUS_UNKNOWN_CONN_ID, &handle.to_le_bytes()),
+                        HciAction::None,
+                    )
+                }
+            }
+            OP_LE_SET_DATA_LENGTH => {
+                if p.len() != 6 {
+                    return (
+                        HciFrame::cmd_complete(opcode, STATUS_INVALID_PARAMS, &[]),
+                        HciAction::None,
+                    );
+                }
+                let handle = u16::from_le_bytes([p[0], p[1]]) & 0x0FFF;
+                let status = if self.conn_handle == Some(handle) {
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_UNKNOWN_CONN_ID
+                };
+                (
+                    HciFrame::cmd_complete(opcode, status, &handle.to_le_bytes()),
+                    HciAction::None,
+                )
+            }
+            OP_LE_READ_PHY => {
+                if p.len() != 2 {
+                    return (
+                        HciFrame::cmd_complete(opcode, STATUS_INVALID_PARAMS, &[]),
+                        HciAction::None,
+                    );
+                }
+                let handle = u16::from_le_bytes([p[0], p[1]]) & 0x0FFF;
+                let mut ret = [0u8; 4];
+                ret[0..2].copy_from_slice(&handle.to_le_bytes());
+                ret[2] = self.active_phy.0.hci_code();
+                ret[3] = self.active_phy.1.hci_code();
+                let status = if self.conn_handle == Some(handle) {
+                    STATUS_SUCCESS
+                } else {
+                    STATUS_UNKNOWN_CONN_ID
+                };
+                (HciFrame::cmd_complete(opcode, status, &ret), HciAction::None)
+            }
+            OP_LE_SET_PHY => {
+                if p.len() != 7 {
+                    return (HciFrame::cmd_status(opcode, STATUS_INVALID_PARAMS), HciAction::None);
+                }
+                let handle = u16::from_le_bytes([p[0], p[1]]) & 0x0FFF;
+                let all_phys = p[2];
+                let tx_phys = if (all_phys & 0x01) != 0 { 0x07 } else { p[3] & 0x07 };
+                let rx_phys = if (all_phys & 0x02) != 0 { 0x07 } else { p[4] & 0x07 };
+                if self.conn_handle == Some(handle) {
+                    (
+                        HciFrame::cmd_status(opcode, STATUS_SUCCESS),
+                        HciAction::SetPhy { tx_phys, rx_phys },
+                    )
+                } else {
+                    (HciFrame::cmd_status(opcode, STATUS_UNKNOWN_CONN_ID), HciAction::None)
+                }
             }
             OP_LE_READ_SUPPORTED_STATES => {
                 // Non-conn adv, scannable adv, connectable adv, passive scan, peripheral connection
@@ -696,16 +920,70 @@ pub struct PhyHciRunner<'a> {
 impl PhyHciRunner<'_> {
     /// Drives the PHY6222 BLE radio indefinitely, serving HCI commands,
     /// advertising, passive scanning, and active peripheral connections.
+    ///
+    /// To enable Link Layer AES-CCM encryption and `LE_Encrypt`, use
+    /// [`Self::run_with_aes`] and pass `&mut Aes::new(p.AES)`.
     pub async fn run(&mut self, radio: &mut BleRadio<'_, Async>) -> ! {
+        self.run_with_aes::<fn(&[u8; 16], &[u8; 16]) -> [u8; 16]>(radio, None)
+            .await
+    }
+
+    /// Drives the PHY6222 BLE radio indefinitely with optional hardware AES-128
+    /// support for Link Layer AES-CCM encryption and `LE_Encrypt`.
+    pub async fn run_with_aes<A: Aes128Block>(
+        &mut self,
+        radio: &mut BleRadio<'_, Async>,
+        mut aes: Option<&mut A>,
+    ) -> ! {
         loop {
             // Drain any pending host commands / ACL frames first.
             while let Ok(frame) = self.state.h2c.try_receive() {
-                self.process_h2c(frame).await;
+                self.process_h2c(frame, aes.as_deref_mut()).await;
             }
 
             if let Some(conn) = self.conn.as_mut() {
-                match conn.run_event(radio).await {
+                match conn.run_event_with_aes(radio, aes.as_deref_mut()).await {
                     Ok(ev) => {
+                        if let Some((tx_phy, rx_phy)) = ev.phy_updated {
+                            self.core.active_phy = (tx_phy, rx_phy);
+                            let _ = self.state.c2h.try_send(HciFrame::le_phy_update_complete(
+                                PERIPHERAL_CONN_HANDLE,
+                                STATUS_SUCCESS,
+                                tx_phy,
+                                rx_phy,
+                            ));
+                        }
+                        if let Some(enc_ev) = ev.enc_event {
+                            match enc_ev {
+                                EncEvent::LtkRequest { rand, ediv } => {
+                                    let _ = self.state.c2h.try_send(HciFrame::le_ltk_request(
+                                        PERIPHERAL_CONN_HANDLE,
+                                        rand,
+                                        ediv,
+                                    ));
+                                }
+                                EncEvent::EncryptionChanged(enabled) => {
+                                    let _ = self.state.c2h.try_send(HciFrame::encryption_change(
+                                        PERIPHERAL_CONN_HANDLE,
+                                        STATUS_SUCCESS,
+                                        enabled,
+                                    ));
+                                }
+                                EncEvent::KeyRefreshed => {
+                                    let _ = self.state.c2h.try_send(HciFrame::encryption_key_refresh_complete(
+                                        PERIPHERAL_CONN_HANDLE,
+                                        STATUS_SUCCESS,
+                                    ));
+                                }
+                                EncEvent::Error(code) => {
+                                    let _ = self.state.c2h.try_send(HciFrame::encryption_change(
+                                        PERIPHERAL_CONN_HANDLE,
+                                        code,
+                                        false,
+                                    ));
+                                }
+                            }
+                        }
                         if ev.acked_acl_pkts > 0 {
                             let _ = self.state.c2h.try_send(HciFrame::num_completed_packets(
                                 PERIPHERAL_CONN_HANDLE,
@@ -722,14 +1000,25 @@ impl PhyHciRunner<'_> {
                     Err(ConnError::Terminated(reason)) | Err(ConnError::SupervisionTimeout(reason)) => {
                         self.conn = None;
                         self.core.conn_handle = None;
+                        self.core.active_phy = (BlePhy::Le1M, BlePhy::Le1M);
                         self.state
                             .c2h
                             .send(HciFrame::disconnection_complete(PERIPHERAL_CONN_HANDLE, reason))
                             .await;
                     }
+                    Err(ConnError::MicFailure) => {
+                        self.conn = None;
+                        self.core.conn_handle = None;
+                        self.core.active_phy = (BlePhy::Le1M, BlePhy::Le1M);
+                        self.state
+                            .c2h
+                            .send(HciFrame::disconnection_complete(PERIPHERAL_CONN_HANDLE, 0x3D))
+                            .await;
+                    }
                     Err(_) => {
                         self.conn = None;
                         self.core.conn_handle = None;
+                        self.core.active_phy = (BlePhy::Le1M, BlePhy::Le1M);
                         self.state
                             .c2h
                             .send(HciFrame::disconnection_complete(PERIPHERAL_CONN_HANDLE, 0x1F))
@@ -750,11 +1039,17 @@ impl PhyHciRunner<'_> {
                         PduType::AdvNonconnInd => radio.advertise_async(*ch, &adv).await.map(|()| AdvEvent::None),
                         _ => radio.advertise_scannable_async(*ch, &adv, scan_rsp.as_ref()).await,
                     };
-                    if let Ok(AdvEvent::ConnectInd { ind, rx_time_us, .. }) = res
+                    if let Ok(AdvEvent::ConnectInd {
+                        ind,
+                        rssi_dbm,
+                        rx_time_us,
+                    }) = res
                         && let Ok(conn) = PeripheralConn::new(&ind, rx_time_us)
                     {
                         self.core.adv_enabled = false;
                         self.core.conn_handle = Some(PERIPHERAL_CONN_HANDLE);
+                        self.core.active_phy = (BlePhy::Le1M, BlePhy::Le1M);
+                        self.core.last_rssi_dbm = rssi_dbm.clamp(-127, 20) as i8;
                         self.conn = Some(conn);
                         self.state
                             .c2h
@@ -767,7 +1062,7 @@ impl PhyHciRunner<'_> {
                 if !connected {
                     let wait = Duration::from_micros(u64::from(self.core.adv_interval_us));
                     if let Some(frame) = wait_or_h2c(self.state, wait).await {
-                        self.process_h2c(frame).await;
+                        self.process_h2c(frame, aes.as_deref_mut()).await;
                     }
                 }
                 continue;
@@ -781,7 +1076,7 @@ impl PhyHciRunner<'_> {
                         let _ = self.state.c2h.try_send(report);
                     }
                     if let Ok(frame) = self.state.h2c.try_receive() {
-                        self.process_h2c(frame).await;
+                        self.process_h2c(frame, aes.as_deref_mut()).await;
                         if !self.core.scan_enabled {
                             break;
                         }
@@ -792,16 +1087,18 @@ impl PhyHciRunner<'_> {
 
             // Idle: sleep until the host sends an HCI command.
             let frame = self.state.h2c.receive().await;
-            self.process_h2c(frame).await;
+            self.process_h2c(frame, aes.as_deref_mut()).await;
         }
     }
 
-    async fn process_h2c(&mut self, frame: HciFrame) {
+    async fn process_h2c<A: Aes128Block>(&mut self, frame: HciFrame, mut aes: Option<&mut A>) {
         match frame.kind {
             PacketKind::Cmd => {
-                let (reply, action) = self.core.handle_command(frame.as_bytes(), || {
-                    (u64::from(crate::sys::fine_time()) << 32) | u64::from(crate::rtc::count())
-                });
+                let (reply, action) = self.core.handle_command_with_aes(
+                    frame.as_bytes(),
+                    || (u64::from(crate::sys::fine_time()) << 32) | u64::from(crate::rtc::count()),
+                    aes.as_deref_mut(),
+                );
                 match action {
                     HciAction::Reset => {
                         self.conn = None;
@@ -809,6 +1106,21 @@ impl PhyHciRunner<'_> {
                     HciAction::Disconnect(reason) => {
                         if let Some(conn) = self.conn.as_mut() {
                             let _ = conn.terminate(reason);
+                        }
+                    }
+                    HciAction::SetPhy { tx_phys, rx_phys } => {
+                        if let Some(conn) = self.conn.as_mut() {
+                            let _ = conn.request_phy(tx_phys, rx_phys);
+                        }
+                    }
+                    HciAction::LtkReply(ltk) => {
+                        if let (Some(conn), Some(aes_ref)) = (self.conn.as_mut(), aes) {
+                            let _ = conn.supply_ltk(aes_ref, &ltk);
+                        }
+                    }
+                    HciAction::LtkNegReply => {
+                        if let Some(conn) = self.conn.as_mut() {
+                            let _ = conn.reject_ltk();
                         }
                     }
                     HciAction::None => {}
@@ -1064,5 +1376,358 @@ mod tests {
         let pkt_len = buf_info.le_acl_data_packet_length;
         assert_eq!(pkt_len, MAX_DATA_PAYLOAD as u16);
         assert_eq!(buf_info.total_num_le_acl_data_packets, TX_QUEUE_DEPTH as u8);
+    }
+
+    #[test]
+    fn hci_phy_and_encryption_commands_and_events_deserialize_via_bt_hci() {
+        let mut core = HciCore::new([0x11, 0x22, 0x33, 0x44, 0x55, 0xC6]);
+        core.conn_handle = Some(PERIPHERAL_CONN_HANDLE);
+        core.active_phy = (BlePhy::Le2M, BlePhy::Le2M);
+        core.last_rssi_dbm = -54;
+
+        // LE_Read_PHY
+        let (rep, act) = core.handle_command(&[0x30, 0x20, 0x02, 0x01, 0x00], || 0);
+        assert_eq!(act, HciAction::None);
+        assert_eq!(rep.as_bytes()[5], STATUS_SUCCESS);
+        assert_eq!(rep.as_bytes()[8], 0x02); // TX = 2M
+        assert_eq!(rep.as_bytes()[9], 0x02); // RX = 2M
+        ControllerToHostPacket::from_hci_bytes_with_kind(rep.kind, rep.as_bytes()).unwrap();
+
+        // LE_Set_PHY (request 2M)
+        let (rep, act) = core.handle_command(&[0x32, 0x20, 0x07, 0x01, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00], || 0);
+        assert_eq!(
+            act,
+            HciAction::SetPhy {
+                tx_phys: 0x02,
+                rx_phys: 0x02
+            }
+        );
+        assert_eq!(rep.as_bytes()[2], STATUS_SUCCESS);
+        ControllerToHostPacket::from_hci_bytes_with_kind(rep.kind, rep.as_bytes()).unwrap();
+
+        // Read_RSSI
+        let (rep, _) = core.handle_command(&[0x05, 0x14, 0x02, 0x01, 0x00], || 0);
+        assert_eq!(rep.as_bytes()[5], STATUS_SUCCESS);
+        assert_eq!(rep.as_bytes()[8] as i8, -54);
+        ControllerToHostPacket::from_hci_bytes_with_kind(rep.kind, rep.as_bytes()).unwrap();
+
+        // LE_Encrypt (FIPS-197 vector in HCI LSB-first byte order)
+        let key_be = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let pt_be = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        ];
+        let expected_be = [
+            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a,
+        ];
+        let mut enc_cmd = [0u8; 3 + 32];
+        enc_cmd[0..2].copy_from_slice(&OP_LE_ENCRYPT.to_le_bytes());
+        enc_cmd[2] = 32;
+        enc_cmd[3..19].copy_from_slice(&reverse_16(&key_be));
+        enc_cmd[19..35].copy_from_slice(&reverse_16(&pt_be));
+        let mut aes = super::super::ccm::test_aes::encrypt_block;
+        let (rep, _) = core.handle_command_with_aes(&enc_cmd, || 0, Some(&mut aes));
+        assert_eq!(rep.as_bytes()[5], STATUS_SUCCESS);
+        assert_eq!(&rep.as_bytes()[6..22], &reverse_16(&expected_be));
+        ControllerToHostPacket::from_hci_bytes_with_kind(rep.kind, rep.as_bytes()).unwrap();
+
+        // LE_Long_Term_Key_Request_Reply + Negative_Reply
+        let mut ltk_cmd = [0u8; 3 + 18];
+        ltk_cmd[0..2].copy_from_slice(&OP_LE_LTK_REQ_REPLY.to_le_bytes());
+        ltk_cmd[2] = 18;
+        ltk_cmd[3..5].copy_from_slice(&PERIPHERAL_CONN_HANDLE.to_le_bytes());
+        ltk_cmd[5..21].copy_from_slice(&[0x5A; 16]);
+        let (rep, act) = core.handle_command(&ltk_cmd, || 0);
+        assert_eq!(act, HciAction::LtkReply([0x5A; 16]));
+        assert_eq!(rep.as_bytes()[5], STATUS_SUCCESS);
+
+        let (rep, act) = core.handle_command(&[0x1B, 0x20, 0x02, 0x01, 0x00], || 0);
+        assert_eq!(act, HciAction::LtkNegReply);
+        assert_eq!(rep.as_bytes()[5], STATUS_SUCCESS);
+
+        // Verify all new HCI events parse cleanly through bt-hci.
+        for frame in [
+            HciFrame::le_phy_update_complete(PERIPHERAL_CONN_HANDLE, STATUS_SUCCESS, BlePhy::Le2M, BlePhy::Le2M),
+            HciFrame::le_ltk_request(PERIPHERAL_CONN_HANDLE, [1, 2, 3, 4, 5, 6, 7, 8], 0x1234),
+            HciFrame::encryption_change(PERIPHERAL_CONN_HANDLE, STATUS_SUCCESS, true),
+            HciFrame::encryption_key_refresh_complete(PERIPHERAL_CONN_HANDLE, STATUS_SUCCESS),
+        ] {
+            let (pkt, rest) = ControllerToHostPacket::from_hci_bytes_with_kind(frame.kind, frame.as_bytes()).unwrap();
+            assert!(rest.is_empty());
+            assert!(matches!(pkt, ControllerToHostPacket::Event(_)));
+        }
+    }
+
+    #[test]
+    fn trouble_host_gatt_server_roundtrips_mtu_read_write_over_phy_hci_transport() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        use core::task::{Context, RawWaker, RawWakerVTable, Waker};
+        use trouble_host::prelude::*;
+
+        #[gatt_server]
+        struct TestServer {
+            battery: BatteryService,
+        }
+
+        #[gatt_service(uuid = service::BATTERY)]
+        struct BatteryService {
+            #[characteristic(uuid = characteristic::BATTERY_LEVEL, read, write, notify)]
+            level: u8,
+        }
+
+        fn noop_waker() -> Waker {
+            const VTABLE: RawWakerVTable = RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+            unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+        }
+
+        let mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0xC6];
+        let state = PhyHciState::new();
+        let (transport, mut phy_runner) = state.split(mac);
+        let controller: ExternalController<_, 4> = ExternalController::new(transport);
+
+        let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
+        let stack = trouble_host::new(controller, &mut resources)
+            .set_random_address(Address::random(mac))
+            .build();
+        let mut runner = stack.runner();
+        let mut peripheral = stack.peripheral();
+
+        let server = TestServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+            name: "PHY6222",
+            appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
+        }))
+        .unwrap();
+        server.set(&server.battery.level, &87u8).unwrap();
+        let level_handle = server.battery.level.handle;
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut run_fut = pin!(runner.run());
+        let mut adv_data = [0u8; 31];
+        let adv_len = AdStructure::encode_slice(
+            &[
+                AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+                AdStructure::CompleteLocalName(b"PHY6222"),
+            ],
+            &mut adv_data,
+        )
+        .unwrap();
+
+        let gatt_write_seen = core::cell::Cell::new(None::<u8>);
+        let disconnected_ok = core::cell::Cell::new(false);
+
+        let mut app_fut = pin!(async {
+            let advertiser = peripheral
+                .advertise(
+                    &Default::default(),
+                    Advertisement::ConnectableScannableUndirected {
+                        adv_data: &adv_data[..adv_len],
+                        scan_data: &[],
+                    },
+                )
+                .await
+                .unwrap();
+            let conn = advertiser
+                .accept()
+                .await
+                .unwrap()
+                .with_attribute_server(&server)
+                .unwrap();
+            loop {
+                match conn.next().await {
+                    GattConnectionEvent::Disconnected { .. } => {
+                        disconnected_ok.set(true);
+                        break;
+                    }
+                    GattConnectionEvent::Gatt { event } => {
+                        if let GattEvent::Write(ref w) = event
+                            && w.handle() == level_handle
+                            && let Some(v) = w.with_data(|_, bytes| bytes.first().copied())
+                        {
+                            gatt_write_seen.set(Some(v));
+                        }
+                        event.accept().unwrap().send().await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        fn pump<F1: Future, F2: Future>(
+            run_fut: &mut core::pin::Pin<&mut F1>,
+            app_fut: &mut core::pin::Pin<&mut F2>,
+            app_done: &mut bool,
+            phy_runner: &mut PhyHciRunner<'_>,
+            outbound_acl: &mut Vec<Vec<u8>>,
+            cx: &mut Context<'_>,
+            steps: usize,
+        ) {
+            for _ in 0..steps {
+                let _ = run_fut.as_mut().poll(cx);
+                if !*app_done && app_fut.as_mut().poll(cx).is_ready() {
+                    *app_done = true;
+                }
+                while let Ok(frame) = phy_runner.state.h2c.try_receive() {
+                    match frame.kind {
+                        PacketKind::Cmd => {
+                            let (rep, _) = phy_runner.core.handle_command(frame.as_bytes(), || 0xDEAD_BEEF);
+                            phy_runner.state.c2h.try_send(rep).unwrap();
+                        }
+                        PacketKind::AclData => {
+                            if let Some((h, _, payload)) = HciCore::parse_acl(frame.as_bytes()) {
+                                outbound_acl.push(payload.to_vec());
+                                let _ = phy_runner.state.c2h.try_send(HciFrame::num_completed_packets(h, 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut outbound_acl: Vec<Vec<u8>> = Vec::new();
+        let mut app_done = false;
+
+        // 1. Boot trouble-host and let it enable advertising.
+        pump(
+            &mut run_fut,
+            &mut app_fut,
+            &mut app_done,
+            &mut phy_runner,
+            &mut outbound_acl,
+            &mut cx,
+            64,
+        );
+        assert!(phy_runner.core.adv_enabled, "trouble-host should enable advertising");
+
+        // 2. Simulate central CONNECT_IND -> inject LE Connection Complete.
+        let ind = ConnectInd {
+            init_addr: [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6],
+            init_random: true,
+            adv_addr: mac,
+            adv_random: true,
+            ch_sel_2: true,
+            access_address: 0x5065_5DAB,
+            crc_init: 0x12_3456,
+            win_size: 2,
+            win_offset: 1,
+            interval: 24,
+            latency: 0,
+            timeout: 200,
+            channel_map: super::super::ll::ChannelMap::all(),
+            hop: 7,
+            sca: 2,
+        };
+        phy_runner.core.adv_enabled = false;
+        phy_runner.core.conn_handle = Some(PERIPHERAL_CONN_HANDLE);
+        phy_runner
+            .state
+            .c2h
+            .try_send(HciFrame::le_connection_complete(PERIPHERAL_CONN_HANDLE, &ind))
+            .unwrap();
+        pump(
+            &mut run_fut,
+            &mut app_fut,
+            &mut app_done,
+            &mut phy_runner,
+            &mut outbound_acl,
+            &mut cx,
+            32,
+        );
+
+        let send_att = |phy_runner: &mut PhyHciRunner<'_>, att_pdu: &[u8]| {
+            let mut l2cap = [0u8; MAX_DATA_PAYLOAD];
+            let len = att_pdu.len() as u16;
+            l2cap[0..2].copy_from_slice(&len.to_le_bytes());
+            l2cap[2..4].copy_from_slice(&0x0004u16.to_le_bytes()); // ATT CID
+            l2cap[4..4 + att_pdu.len()].copy_from_slice(att_pdu);
+            let rx = RxDataPdu {
+                llid: Llid::Start,
+                len: (4 + att_pdu.len()) as u8,
+                data: l2cap,
+            };
+            phy_runner
+                .state
+                .c2h
+                .try_send(HciFrame::acl_from_rx(PERIPHERAL_CONN_HANDLE, &rx))
+                .unwrap();
+        };
+
+        // 3. ATT Exchange MTU Request (0x02, client_mtu=128) -> expect Exchange MTU Response (0x03).
+        outbound_acl.clear();
+        send_att(&mut phy_runner, &[0x02, 128, 0]);
+        pump(
+            &mut run_fut,
+            &mut app_fut,
+            &mut app_done,
+            &mut phy_runner,
+            &mut outbound_acl,
+            &mut cx,
+            32,
+        );
+        let mtu_rsp = outbound_acl
+            .iter()
+            .find(|p| p.len() >= 7 && p[4] == 0x03)
+            .expect("ATT Exchange MTU Rsp");
+        let server_mtu = u16::from_le_bytes([mtu_rsp[5], mtu_rsp[6]]);
+        assert!(server_mtu >= 23);
+
+        // 4. ATT Read Request (0x0A, level_handle) -> expect Read Response (0x0B, 87).
+        outbound_acl.clear();
+        let h_le = level_handle.to_le_bytes();
+        send_att(&mut phy_runner, &[0x0A, h_le[0], h_le[1]]);
+        pump(
+            &mut run_fut,
+            &mut app_fut,
+            &mut app_done,
+            &mut phy_runner,
+            &mut outbound_acl,
+            &mut cx,
+            32,
+        );
+        let read_rsp = outbound_acl
+            .iter()
+            .find(|p| p.len() >= 6 && p[4] == 0x0B)
+            .expect("ATT Read Rsp");
+        assert_eq!(read_rsp[5], 87);
+
+        // 5. ATT Write Request (0x12, level_handle, 42) -> expect Write Response (0x13) and value=42.
+        outbound_acl.clear();
+        send_att(&mut phy_runner, &[0x12, h_le[0], h_le[1], 42]);
+        pump(
+            &mut run_fut,
+            &mut app_fut,
+            &mut app_done,
+            &mut phy_runner,
+            &mut outbound_acl,
+            &mut cx,
+            32,
+        );
+        assert!(
+            outbound_acl.iter().any(|p| p.len() >= 5 && p[4] == 0x13),
+            "ATT Write Rsp"
+        );
+        assert_eq!(gatt_write_seen.get(), Some(42));
+        assert_eq!(server.get(&server.battery.level).unwrap(), 42);
+
+        // 6. Simulate disconnect -> app task exits cleanly.
+        phy_runner.core.conn_handle = None;
+        phy_runner
+            .state
+            .c2h
+            .try_send(HciFrame::disconnection_complete(PERIPHERAL_CONN_HANDLE, 0x13))
+            .unwrap();
+        pump(
+            &mut run_fut,
+            &mut app_fut,
+            &mut app_done,
+            &mut phy_runner,
+            &mut outbound_acl,
+            &mut cx,
+            32,
+        );
+        assert!(app_done);
+        assert!(disconnected_ok.get());
     }
 }
