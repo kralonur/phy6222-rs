@@ -13,6 +13,10 @@ categories = ["embedded", "hardware-support", "no-std", "asynchronous"]
 # Run host tests from the repo root with --manifest-path phy6222-hal/Cargo.toml --lib.
 bench = false
 
+[[example]]
+name = "ble_gatt"
+required-features = ["ble-hci", "xip"]
+
 [features]
 default = ["time-driver"]
 ## Embassy time driver: RTC (32.768 kHz) as the clock, TIMER5 as the alarm.
@@ -61,9 +65,22 @@ rand_core = "0.9"
 # cfgs referenced by embassy-hal-internal macros; this HAL is its own runtime.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("rt"))'] }
 
+[dev-dependencies]
+embassy-futures = "0.1"
+static_cell = "2"
+trouble-host = { version = "0.8", default-features = false, features = [
+    "peripheral",
+    "gatt",
+    "derive",
+    "default-packet-pool-mtu-128",
+    "default-packet-pool-size-4",
+    "l2cap-rx-queue-size-2",
+    "l2cap-tx-queue-size-2",
+    "connection-event-queue-size-2",
+] }
+
 [target.'cfg(target_arch = "arm")'.dev-dependencies]
 embassy-executor = { version = "0.10", features = ["platform-cortex-m", "executor-thread"] }
-static_cell = "2"
 portable-atomic = { version = "1", features = ["critical-section"] }
 
 [package.metadata.docs.rs]

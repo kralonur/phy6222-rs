@@ -16,7 +16,7 @@ are bound at compile time with `bind_interrupts!`.
 | `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
 | `uart`   | `BufferedUart` + `split()` (UART0/UART1): static RX ring, IRQ RX/TX, `embedded-io(-async)` | Proven live on a smart scale |
 | `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
-| `ble`    | Blocking & async BLE 1M PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control), hardware `RTLP` peripheral connection engine (`ble::conn`), and `bt-hci` `Transport` bridge (`ble::hci` for `trouble-host`) | Compile & unit-tested; needs devboard validation |
+| `ble`    | Blocking & async BLE 1M/2M/Coded (S=2/S=8) PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control + PHY/encryption handshake), AES-CCM (`ble::ccm` backed by hardware `Aes`), hardware `RTLP` peripheral connection engine (`ble::conn`), and `bt-hci` `Transport` (`ble::hci`, end-to-end verified with `trouble-host` 0.8 GATT server) | Compile & unit-tested; needs devboard validation |
 | `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits | Proven live on a smart scale (NV counters & resumable OTA) |
 | `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
 | `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
@@ -54,10 +54,10 @@ cargo build --release --example ble_beacon --features rom-boot
 python3 tools/phy6222_flash.py pack \
     target/thumbv6m-none-eabi/release/examples/ble_beacon -o ble_beacon.hex
 
-# Build & pack a standalone XIP + bt-hci BLE peripheral image (~443 KB code space):
-cargo build --release --example ble_peripheral --features ble-hci,xip
+# Build & pack a standalone XIP + trouble-host BLE 5.0 GATT server (~443 KB code space):
+cargo build --release --example ble_gatt --features ble-hci,xip
 python3 tools/phy6222_flash.py pack \
-    target/thumbv6m-none-eabi/release/examples/ble_peripheral -o ble_peripheral_xip.hex
+    target/thumbv6m-none-eabi/release/examples/ble_gatt -o ble_gatt_xip.hex
 
 # Or flash directly over UART (requires pyserial):
 python3 tools/phy6222_flash.py flash \
@@ -92,7 +92,8 @@ Examples:
 - [peripherals](examples/peripherals.rs): interrupt-driven I²C, SPI, ADC, TIM6 async delay, GPIO, PWM, watchdog, and RNG
 - [self_test](examples/self_test.rs): AES known-answer vector, SRAM DMA copy/fill (byte & u32), and TIM6 alongside Embassy time
 - [input_hid](examples/input_hid.rs): async KSCAN key matrix + QDEC rotary encoder + scannable BLE 1M advertising (`SCAN_REQ`/`SCAN_RSP`)
-- [ble_peripheral](examples/ble_peripheral.rs): connectable BLE 1M peripheral (`ADV_IND` + `PeripheralConn` hardware `RTLP` loop; with `--features ble-hci,xip`, full `bt-hci` `ExternalController` running from XIP flash)
+- [ble_peripheral](examples/ble_peripheral.rs): connectable BLE peripheral (`ADV_IND` + `PeripheralConn` hardware `RTLP` loop; with `--features ble-hci,xip`, `bt-hci` `ExternalController` running from XIP flash)
+- [ble_gatt](examples/ble_gatt.rs): full `trouble-host` 0.8 BLE 5.0 GATT Server (Battery Service with ADC VDD notifications + custom LED control service + hardware AES-CCM), executing from XIP flash (`--features ble-hci,xip`)
 
 ## Driver constraints
 
@@ -130,7 +131,7 @@ one-hot encoded MAC at `0x900` (all optional).
 
 ## Not yet covered
 
-- BLE 2M / Coded PHY (S=2/S=8) and Link Layer AES-CCM encryption (`LL_ENC_REQ`/`LL_START_ENC_REQ`).
+- BLE Central / initiator connection role and BLE 5.x Extended Advertising (`ADV_EXT_IND`).
 - SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
 - Peripheral/async DMA, voice/DMIC, I²C/SPI slave.
 
