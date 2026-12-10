@@ -1,6 +1,7 @@
-//! Pure-Rust Bluetooth HCI Peripheral Controller & [`bt_hci::transport::Transport`].
+//! Pure-Rust Bluetooth HCI Dual-Role (Peripheral & Central) Controller and
+//! [`bt_hci::transport::Transport`].
 //!
-//! Bridges [`BleRadio`] + [`PeripheralConn`] to
+//! Bridges [`BleRadio`] + [`PeripheralConn`] / [`CentralConn`] to
 //! standard `bt-hci` hosts such as Embassy's `trouble-host`:
 //!
 //! ```ignore
@@ -9,7 +10,8 @@
 //!
 //! static HCI_STATE: PhyHciState = PhyHciState::new();
 //! let (transport, mut runner) = HCI_STATE.split([0x11, 0x22, 0x33, 0x44, 0x55, 0xC6]);
-//! // Spawn `runner.run(&mut ble_radio)` on an Embassy task, then wrap `transport`:
+//! // Spawn `runner.run_with_aes(&mut ble_radio, Some(&mut aes))` on an Embassy task,
+//! // then wrap `transport`:
 //! let controller: ExternalController<_, 4> = ExternalController::new(transport);
 //! ```
 //!
@@ -17,9 +19,9 @@
 
 use super::ccm::{Aes128Block, reverse_16};
 use super::conn::{
-    ConnError, DEFAULT_LL_FEATURES, EncEvent, MAX_DATA_PAYLOAD, PeripheralConn, RxDataPdu, TX_QUEUE_DEPTH,
+    CentralConn, ConnError, DEFAULT_LL_FEATURES, EncEvent, MAX_DATA_PAYLOAD, PeripheralConn, RxDataPdu, TX_QUEUE_DEPTH,
 };
-use super::ll::{ConnectInd, Llid, VersionInfo};
+use super::ll::{ChannelMap, ConnectInd, Llid, VersionInfo, generate_access_address};
 use super::{AdvChannel, AdvEvent, AdvPdu, Async, BlePhy, BleRadio, MAX_ADV_DATA_LEN, PduType, RxPacket};
 use bt_hci::transport::{PacketKind, PacketToController, PacketToHost, Transport};
 use core::future::{Future, poll_fn};
@@ -43,6 +45,7 @@ const OP_SET_EVENT_MASK: u16 = 0x0C01;
 const OP_RESET: u16 = 0x0C03;
 const OP_SET_C2H_FLOW_CTRL: u16 = 0x0C31;
 const OP_HOST_BUFFER_SIZE: u16 = 0x0C33;
+const OP_HOST_NUM_COMPLETED_PACKETS: u16 = 0x0C35;
 const OP_SET_EVENT_MASK_PAGE2: u16 = 0x0C63;
 const OP_READ_LOCAL_VERSION: u16 = 0x1001;
 const OP_READ_LOCAL_COMMANDS: u16 = 0x1002;
@@ -61,21 +64,32 @@ const OP_LE_SET_SCAN_RSP_DATA: u16 = 0x2009;
 const OP_LE_SET_ADV_ENABLE: u16 = 0x200A;
 const OP_LE_SET_SCAN_PARAMS: u16 = 0x200B;
 const OP_LE_SET_SCAN_ENABLE: u16 = 0x200C;
+const OP_LE_CREATE_CONN: u16 = 0x200D;
+const OP_LE_CREATE_CONN_CANCEL: u16 = 0x200E;
 const OP_LE_READ_ACCEPT_LIST_SIZE: u16 = 0x200F;
 const OP_LE_CLEAR_ACCEPT_LIST: u16 = 0x2010;
 const OP_LE_ADD_ACCEPT_LIST: u16 = 0x2011;
+const OP_LE_CONN_UPDATE: u16 = 0x2013;
 const OP_LE_ENCRYPT: u16 = 0x2017;
 const OP_LE_RAND: u16 = 0x2018;
+const OP_LE_ENABLE_ENCRYPTION: u16 = 0x2019;
 const OP_LE_LTK_REQ_REPLY: u16 = 0x201A;
 const OP_LE_LTK_REQ_NEG_REPLY: u16 = 0x201B;
 const OP_LE_READ_SUPPORTED_STATES: u16 = 0x201C;
 const OP_LE_SET_DATA_LENGTH: u16 = 0x2022;
 const OP_LE_READ_DEFAULT_DATA_LEN: u16 = 0x2023;
 const OP_LE_WRITE_DEFAULT_DATA_LEN: u16 = 0x2024;
+const OP_LE_ADD_RESOLVING_LIST: u16 = 0x2027;
+const OP_LE_REMOVE_RESOLVING_LIST: u16 = 0x2028;
+const OP_LE_CLEAR_RESOLVING_LIST: u16 = 0x2029;
+const OP_LE_READ_RESOLVING_LIST_SIZE: u16 = 0x202A;
+const OP_LE_SET_ADDR_RES_ENABLE: u16 = 0x202D;
+const OP_LE_SET_RPA_TIMEOUT: u16 = 0x202E;
 const OP_LE_READ_MAX_DATA_LEN: u16 = 0x202F;
 const OP_LE_READ_PHY: u16 = 0x2030;
 const OP_LE_SET_DEFAULT_PHY: u16 = 0x2031;
 const OP_LE_SET_PHY: u16 = 0x2032;
+const OP_LE_SET_PRIVACY_MODE: u16 = 0x204E;
 
 // Standard HCI Event Codes
 const EVT_DISCONNECTION_COMPLETE: u8 = 0x05;
@@ -208,7 +222,8 @@ impl HciFrame {
         Self::event(EVT_COMMAND_STATUS, &params)
     }
 
-    /// Builds an HCI `LE Connection Complete` meta event (`0x3E`, subevent `0x01`).
+    /// Builds an HCI `LE Connection Complete` meta event (`0x3E`, subevent `0x01`)
+    /// for a Peripheral role connection (`role = 0x01`).
     pub fn le_connection_complete(handle: u16, ind: &ConnectInd) -> Self {
         let mut p = [0u8; 19];
         p[0] = LE_SUBEVT_CONN_COMPLETE;
@@ -221,6 +236,32 @@ impl HciFrame {
         p[14..16].copy_from_slice(&ind.latency.to_le_bytes());
         p[16..18].copy_from_slice(&ind.timeout.to_le_bytes());
         p[18] = ind.sca & 0x07;
+        Self::event(EVT_LE_META, &p)
+    }
+
+    /// Builds an HCI `LE Connection Complete` meta event (`0x3E`, subevent `0x01`)
+    /// for a Central role connection (`role = 0x00`).
+    pub fn le_connection_complete_central(handle: u16, ind: &ConnectInd) -> Self {
+        let mut p = [0u8; 19];
+        p[0] = LE_SUBEVT_CONN_COMPLETE;
+        p[1] = STATUS_SUCCESS;
+        p[2..4].copy_from_slice(&handle.to_le_bytes());
+        p[4] = 0x00; // Role = Central
+        p[5] = u8::from(ind.adv_random);
+        p[6..12].copy_from_slice(&ind.adv_addr);
+        p[12..14].copy_from_slice(&ind.interval.to_le_bytes());
+        p[14..16].copy_from_slice(&ind.latency.to_le_bytes());
+        p[16..18].copy_from_slice(&ind.timeout.to_le_bytes());
+        p[18] = ind.sca & 0x07;
+        Self::event(EVT_LE_META, &p)
+    }
+
+    /// Builds an HCI `LE Connection Complete` error event (e.g. `0x02` when
+    /// `LE_Create_Connection_Cancel` aborts an in-progress initiation).
+    pub fn le_connection_complete_error(status: u8) -> Self {
+        let mut p = [0u8; 19];
+        p[0] = LE_SUBEVT_CONN_COMPLETE;
+        p[1] = status;
         Self::event(EVT_LE_META, &p)
     }
 
@@ -325,6 +366,25 @@ impl HciFrame {
     }
 }
 
+/// Parameters parsed from an HCI `LE_Create_Connection` (`0x200D`) command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CreateConnParams {
+    /// `true` to match any peer in the accept list rather than `peer_addr`.
+    pub use_accept_list: bool,
+    /// `true` if `peer_addr` is a random address.
+    pub peer_random: bool,
+    /// Target peer Bluetooth Device Address (LSB first).
+    pub peer_addr: [u8; 6],
+    /// `true` if the initiator uses its random address (`Own_Address_Type & 1 == 1`).
+    pub own_random: bool,
+    /// Selected connection interval in 1.25 ms units (`6..=3200`).
+    pub interval: u16,
+    /// Peripheral latency (skipped events).
+    pub latency: u16,
+    /// Supervision timeout in 10 ms units (`10..=3200`).
+    pub timeout: u16,
+}
+
 /// Side effect requested by [`HciCore::handle_command`] for the radio runner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HciAction {
@@ -340,6 +400,19 @@ pub enum HciAction {
         tx_phys: u8,
         /// Preferred RX PHYs bitmask.
         rx_phys: u8,
+    },
+    /// Start initiating a Central connection to a connectable advertiser.
+    CreateConn(CreateConnParams),
+    /// Cancel an active Central connection initiation.
+    CancelCreateConn,
+    /// Start or refresh Link Layer AES-CCM encryption as Central (`LE_Enable_Encryption`).
+    EnableEncryption {
+        /// 64-bit random number (zeros for LESC).
+        rand: [u8; 8],
+        /// 16-bit encrypted diversifier (0 for LESC).
+        ediv: u16,
+        /// 16-byte Long Term Key (HCI LSB-first order).
+        ltk: [u8; 16],
     },
     /// Host supplied an LTK in response to `LE_Long_Term_Key_Request` (LSB first).
     LtkReply([u8; 16]),
@@ -373,7 +446,9 @@ pub struct HciCore {
     pub scan_rsp_len: usize,
     /// `true` while passive scanning is enabled.
     pub scan_enabled: bool,
-    /// Active peripheral connection handle, if connected.
+    /// Active Central connection initiation request, if initiating.
+    pub initiating: Option<CreateConnParams>,
+    /// Active connection handle, if connected (Peripheral or Central).
     pub conn_handle: Option<u16>,
     /// Active connection `(tx_phy, rx_phy)` reported by `LE_Read_PHY`.
     pub active_phy: (BlePhy, BlePhy),
@@ -403,6 +478,7 @@ impl HciCore {
             scan_rsp_data: [0u8; MAX_ADV_DATA_LEN],
             scan_rsp_len: 0,
             scan_enabled: false,
+            initiating: None,
             conn_handle: None,
             active_phy: (BlePhy::Le1M, BlePhy::Le1M),
             last_rssi_dbm: -60,
@@ -432,6 +508,38 @@ impl HciCore {
             None
         };
         (adv, scan_rsp)
+    }
+
+    /// Builds a spec-compliant [`ConnectInd`] PDU from [`CreateConnParams`] and
+    /// an entropy seed.
+    pub fn build_connect_ind(&self, params: &CreateConnParams, seed: u32) -> ConnectInd {
+        let init_addr = if params.own_random {
+            self.random_addr
+        } else {
+            self.bd_addr
+        };
+        let aa = generate_access_address(
+            seed ^ u32::from_le_bytes([init_addr[0], init_addr[1], init_addr[2], init_addr[3]]),
+        );
+        let crc_init = ((seed.wrapping_mul(0x9E37_79B9) ^ 0x55_AA33) & 0x00FF_FFFF).max(1);
+        let hop = 5 + ((seed as u8) % 12);
+        ConnectInd {
+            init_addr,
+            init_random: params.own_random,
+            adv_addr: params.peer_addr,
+            adv_random: params.peer_random,
+            ch_sel_2: true,
+            access_address: aa,
+            crc_init,
+            win_size: 2,
+            win_offset: 2,
+            interval: params.interval.clamp(6, 3200),
+            latency: params.latency,
+            timeout: params.timeout.clamp(10, 3200),
+            channel_map: ChannelMap::all(),
+            hop,
+            sca: 0, // 500 ppm (conservative RC32k)
+        }
     }
 
     /// Processes a raw HCI Command frame (`opcode_lo, opcode_hi, plen, params...`)
@@ -465,6 +573,7 @@ impl HciCore {
             OP_RESET => {
                 self.adv_enabled = false;
                 self.scan_enabled = false;
+                self.initiating = None;
                 self.conn_handle = None;
                 self.active_phy = (BlePhy::Le1M, BlePhy::Le1M);
                 self.adv_data_len = 0;
@@ -478,12 +587,21 @@ impl HciCore {
             OP_SET_EVENT_MASK
             | OP_SET_C2H_FLOW_CTRL
             | OP_HOST_BUFFER_SIZE
+            | OP_HOST_NUM_COMPLETED_PACKETS
             | OP_SET_EVENT_MASK_PAGE2
             | OP_LE_SET_EVENT_MASK
             | OP_LE_CLEAR_ACCEPT_LIST
             | OP_LE_ADD_ACCEPT_LIST
             | OP_LE_WRITE_DEFAULT_DATA_LEN
+            | OP_LE_ADD_RESOLVING_LIST
+            | OP_LE_REMOVE_RESOLVING_LIST
+            | OP_LE_CLEAR_RESOLVING_LIST
+            | OP_LE_SET_ADDR_RES_ENABLE
+            | OP_LE_SET_RPA_TIMEOUT
+            | OP_LE_SET_PRIVACY_MODE
             | OP_LE_SET_DEFAULT_PHY => (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[]), HciAction::None),
+            OP_LE_READ_RESOLVING_LIST_SIZE => (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[4]), HciAction::None),
+            OP_LE_CONN_UPDATE => (HciFrame::cmd_status(opcode, STATUS_SUCCESS), HciAction::None),
 
             OP_READ_LOCAL_VERSION => {
                 let v = self.version;
@@ -648,6 +766,62 @@ impl HciCore {
                 self.scan_enabled = p[0] != 0;
                 (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[]), HciAction::None)
             }
+            OP_LE_CREATE_CONN => {
+                if p.len() != 25 {
+                    return (HciFrame::cmd_status(opcode, STATUS_INVALID_PARAMS), HciAction::None);
+                }
+                let use_accept_list = p[4] != 0;
+                let peer_random = (p[5] & 1) != 0;
+                let mut peer_addr = [0u8; 6];
+                peer_addr.copy_from_slice(&p[6..12]);
+                let own_random = (p[12] & 1) != 0;
+                let min_interval = u16::from_le_bytes([p[13], p[14]]).clamp(6, 3200);
+                let max_interval = u16::from_le_bytes([p[15], p[16]]).clamp(min_interval, 3200);
+                let latency = u16::from_le_bytes([p[17], p[18]]);
+                let timeout = u16::from_le_bytes([p[19], p[20]]).clamp(10, 3200);
+                let params = CreateConnParams {
+                    use_accept_list,
+                    peer_random,
+                    peer_addr,
+                    own_random,
+                    interval: max_interval,
+                    latency,
+                    timeout,
+                };
+                self.initiating = Some(params);
+                (
+                    HciFrame::cmd_status(opcode, STATUS_SUCCESS),
+                    HciAction::CreateConn(params),
+                )
+            }
+            OP_LE_CREATE_CONN_CANCEL => {
+                let was_init = self.initiating.take().is_some();
+                let act = if was_init {
+                    HciAction::CancelCreateConn
+                } else {
+                    HciAction::None
+                };
+                (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[]), act)
+            }
+            OP_LE_ENABLE_ENCRYPTION => {
+                if p.len() != 28 {
+                    return (HciFrame::cmd_status(opcode, STATUS_INVALID_PARAMS), HciAction::None);
+                }
+                let handle = u16::from_le_bytes([p[0], p[1]]) & 0x0FFF;
+                if self.conn_handle == Some(handle) {
+                    let mut rand = [0u8; 8];
+                    rand.copy_from_slice(&p[2..10]);
+                    let ediv = u16::from_le_bytes([p[10], p[11]]);
+                    let mut ltk = [0u8; 16];
+                    ltk.copy_from_slice(&p[12..28]);
+                    (
+                        HciFrame::cmd_status(opcode, STATUS_SUCCESS),
+                        HciAction::EnableEncryption { rand, ediv, ltk },
+                    )
+                } else {
+                    (HciFrame::cmd_status(opcode, STATUS_UNKNOWN_CONN_ID), HciAction::None)
+                }
+            }
             OP_LE_READ_ACCEPT_LIST_SIZE => (HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &[1]), HciAction::None),
             OP_LE_ENCRYPT => {
                 if p.len() != 32 {
@@ -779,8 +953,9 @@ impl HciCore {
                 }
             }
             OP_LE_READ_SUPPORTED_STATES => {
-                // Non-conn adv, scannable adv, connectable adv, passive scan, peripheral connection
-                let states: u64 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 10) | (1 << 11);
+                // Non-conn/scannable/connectable adv, passive scan, initiating, central & peripheral connections
+                let states: u64 =
+                    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
                 (
                     HciFrame::cmd_complete(opcode, STATUS_SUCCESS, &states.to_le_bytes()),
                     HciAction::None,
@@ -910,11 +1085,51 @@ impl Transport for PhyHciTransport<'_> {
     }
 }
 
-/// Radio-side async HCI controller task driving [`BleRadio`] and [`PeripheralConn`].
+enum ActiveConn {
+    Peripheral(PeripheralConn),
+    Central(CentralConn),
+}
+
+impl ActiveConn {
+    async fn run_event_with_aes<A: Aes128Block>(
+        &mut self,
+        radio: &mut BleRadio<'_, Async>,
+        aes: Option<&mut A>,
+    ) -> Result<super::conn::ConnEvent, ConnError> {
+        match self {
+            Self::Peripheral(c) => c.run_event_with_aes(radio, aes).await,
+            Self::Central(c) => c.run_event_with_aes(radio, aes).await,
+        }
+    }
+
+    fn queue_acl(&mut self, llid: Llid, payload: &[u8]) -> Result<(), ConnError> {
+        match self {
+            Self::Peripheral(c) => c.queue_acl(llid, payload),
+            Self::Central(c) => c.queue_acl(llid, payload),
+        }
+    }
+
+    fn terminate(&mut self, reason: u8) -> Result<(), ConnError> {
+        match self {
+            Self::Peripheral(c) => c.terminate(reason),
+            Self::Central(c) => c.terminate(reason),
+        }
+    }
+
+    fn request_phy(&mut self, tx_phys: u8, rx_phys: u8) -> Result<(), ConnError> {
+        match self {
+            Self::Peripheral(c) => c.request_phy(tx_phys, rx_phys),
+            Self::Central(c) => c.request_phy(tx_phys, rx_phys),
+        }
+    }
+}
+
+/// Radio-side async HCI controller task driving [`BleRadio`] and
+/// [`PeripheralConn`] / [`CentralConn`].
 pub struct PhyHciRunner<'a> {
     state: &'a PhyHciState,
     core: HciCore,
-    conn: Option<PeripheralConn>,
+    conn: Option<ActiveConn>,
 }
 
 impl PhyHciRunner<'_> {
@@ -1050,7 +1265,7 @@ impl PhyHciRunner<'_> {
                         self.core.conn_handle = Some(PERIPHERAL_CONN_HANDLE);
                         self.core.active_phy = (BlePhy::Le1M, BlePhy::Le1M);
                         self.core.last_rssi_dbm = rssi_dbm.clamp(-127, 20) as i8;
-                        self.conn = Some(conn);
+                        self.conn = Some(ActiveConn::Peripheral(conn));
                         self.state
                             .c2h
                             .send(HciFrame::le_connection_complete(PERIPHERAL_CONN_HANDLE, &ind))
@@ -1063,6 +1278,39 @@ impl PhyHciRunner<'_> {
                     let wait = Duration::from_micros(u64::from(self.core.adv_interval_us));
                     if let Some(frame) = wait_or_h2c(self.state, wait).await {
                         self.process_h2c(frame, aes.as_deref_mut()).await;
+                    }
+                }
+                continue;
+            }
+
+            if let Some(params) = self.core.initiating {
+                let target = if params.use_accept_list {
+                    None
+                } else {
+                    Some((params.peer_addr, params.peer_random))
+                };
+                let seed = crate::sys::fine_time() ^ crate::rtc::count();
+                let mut ind = self.core.build_connect_ind(&params, seed);
+                for ch in AdvChannel::ALL {
+                    if let Ok(Some((tx_done_us, rssi_dbm))) = radio.initiate_async(ch, target, &mut ind, 20_000).await
+                        && let Ok(conn) = CentralConn::new(&ind, tx_done_us)
+                    {
+                        self.core.initiating = None;
+                        self.core.conn_handle = Some(PERIPHERAL_CONN_HANDLE);
+                        self.core.active_phy = (BlePhy::Le1M, BlePhy::Le1M);
+                        self.core.last_rssi_dbm = rssi_dbm.clamp(-127, 20) as i8;
+                        self.conn = Some(ActiveConn::Central(conn));
+                        self.state
+                            .c2h
+                            .send(HciFrame::le_connection_complete_central(PERIPHERAL_CONN_HANDLE, &ind))
+                            .await;
+                        break;
+                    }
+                    if let Ok(frame) = self.state.h2c.try_receive() {
+                        self.process_h2c(frame, aes.as_deref_mut()).await;
+                        if self.core.initiating.is_none() {
+                            break;
+                        }
                     }
                 }
                 continue;
@@ -1113,13 +1361,27 @@ impl PhyHciRunner<'_> {
                             let _ = conn.request_phy(tx_phys, rx_phys);
                         }
                     }
+                    HciAction::CreateConn(_) => {}
+                    HciAction::CancelCreateConn => {
+                        self.state.c2h.send(reply).await;
+                        self.state
+                            .c2h
+                            .send(HciFrame::le_connection_complete_error(STATUS_UNKNOWN_CONN_ID))
+                            .await;
+                        return;
+                    }
+                    HciAction::EnableEncryption { rand, ediv, ltk } => {
+                        if let Some(ActiveConn::Central(conn)) = self.conn.as_mut() {
+                            let _ = conn.start_encryption(&ltk, rand, ediv);
+                        }
+                    }
                     HciAction::LtkReply(ltk) => {
-                        if let (Some(conn), Some(aes_ref)) = (self.conn.as_mut(), aes) {
+                        if let (Some(ActiveConn::Peripheral(conn)), Some(aes_ref)) = (self.conn.as_mut(), aes) {
                             let _ = conn.supply_ltk(aes_ref, &ltk);
                         }
                     }
                     HciAction::LtkNegReply => {
-                        if let Some(conn) = self.conn.as_mut() {
+                        if let Some(ActiveConn::Peripheral(conn)) = self.conn.as_mut() {
                             let _ = conn.reject_ltk();
                         }
                     }
@@ -1729,5 +1991,633 @@ mod tests {
         );
         assert!(app_done);
         assert!(disconnected_ok.get());
+    }
+
+    #[test]
+    fn hci_central_and_security_commands_deserialize_via_bt_hci() {
+        let mut core = HciCore::new([0x21, 0x22, 0x23, 0x24, 0x25, 0xD6]);
+
+        // LE_Create_Connection (25 param bytes)
+        let mut cc = [0u8; 3 + 25];
+        cc[0..2].copy_from_slice(&OP_LE_CREATE_CONN.to_le_bytes());
+        cc[2] = 25;
+        cc[3..5].copy_from_slice(&0x0060u16.to_le_bytes()); // scan_interval
+        cc[5..7].copy_from_slice(&0x0030u16.to_le_bytes()); // scan_window
+        cc[7] = 0; // direct peer
+        cc[8] = 1; // random peer
+        cc[9..15].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0xC6]);
+        cc[15] = 1; // own random
+        cc[16..18].copy_from_slice(&24u16.to_le_bytes()); // min_interval
+        cc[18..20].copy_from_slice(&40u16.to_le_bytes()); // max_interval
+        cc[20..22].copy_from_slice(&0u16.to_le_bytes()); // latency
+        cc[22..24].copy_from_slice(&200u16.to_le_bytes()); // timeout
+        let (rep, act) = core.handle_command(&cc, || 0);
+        assert_eq!(rep.as_bytes()[2], STATUS_SUCCESS);
+        let HciAction::CreateConn(params) = act else {
+            panic!("expected HciAction::CreateConn");
+        };
+        assert_eq!(params.peer_addr, [0x11, 0x22, 0x33, 0x44, 0x55, 0xC6]);
+        assert!(params.peer_random);
+        assert!(params.own_random);
+        assert_eq!(params.interval, 40);
+        ControllerToHostPacket::from_hci_bytes_with_kind(rep.kind, rep.as_bytes()).unwrap();
+
+        // LE_Create_Connection_Cancel
+        let (rep, act) = core.handle_command(&[0x0E, 0x20, 0x00], || 0);
+        assert_eq!(act, HciAction::CancelCreateConn);
+        assert_eq!(rep.as_bytes()[5], STATUS_SUCCESS);
+        ControllerToHostPacket::from_hci_bytes_with_kind(rep.kind, rep.as_bytes()).unwrap();
+
+        // LE_Enable_Encryption (28 param bytes)
+        core.conn_handle = Some(PERIPHERAL_CONN_HANDLE);
+        let mut ee = [0u8; 3 + 28];
+        ee[0..2].copy_from_slice(&OP_LE_ENABLE_ENCRYPTION.to_le_bytes());
+        ee[2] = 28;
+        ee[3..5].copy_from_slice(&PERIPHERAL_CONN_HANDLE.to_le_bytes());
+        ee[5..13].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        ee[13..15].copy_from_slice(&0x5678u16.to_le_bytes());
+        ee[15..31].copy_from_slice(&[0xA5; 16]);
+        let (rep, act) = core.handle_command(&ee, || 0);
+        assert_eq!(rep.as_bytes()[2], STATUS_SUCCESS);
+        assert_eq!(
+            act,
+            HciAction::EnableEncryption {
+                rand: [1, 2, 3, 4, 5, 6, 7, 8],
+                ediv: 0x5678,
+                ltk: [0xA5; 16],
+            }
+        );
+        ControllerToHostPacket::from_hci_bytes_with_kind(rep.kind, rep.as_bytes()).unwrap();
+
+        // Resolving list size + privacy mode + Central connection complete events
+        let (rep, _) = core.handle_command(&[0x2A, 0x20, 0x00], || 0);
+        assert_eq!(rep.as_bytes()[5], STATUS_SUCCESS);
+        assert_eq!(rep.as_bytes()[6], 4);
+        ControllerToHostPacket::from_hci_bytes_with_kind(rep.kind, rep.as_bytes()).unwrap();
+
+        let ind = core.build_connect_ind(&params, 0x1234_5678);
+        for frame in [
+            HciFrame::le_connection_complete_central(PERIPHERAL_CONN_HANDLE, &ind),
+            HciFrame::le_connection_complete_error(STATUS_UNKNOWN_CONN_ID),
+        ] {
+            let (pkt, rest) = ControllerToHostPacket::from_hci_bytes_with_kind(frame.kind, frame.as_bytes()).unwrap();
+            assert!(rest.is_empty());
+            assert!(matches!(pkt, ControllerToHostPacket::Event(_)));
+        }
+    }
+
+    #[test]
+    fn trouble_host_central_and_peripheral_pair_bond_encrypt_gatt_and_reconnect() {
+        use super::super::bond::{BondRecord, BondStore};
+        use crate::flash::SECTOR;
+        use core::cell::Cell;
+        use core::task::{Context, RawWaker, RawWakerVTable, Waker};
+        use embedded_storage::nor_flash::{ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash};
+        use trouble_host::prelude::*;
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        struct MockFlashErr;
+        impl NorFlashError for MockFlashErr {
+            fn kind(&self) -> NorFlashErrorKind {
+                NorFlashErrorKind::Other
+            }
+        }
+        struct MockFlash([u8; (SECTOR as usize) * 2]);
+        impl MockFlash {
+            fn new() -> Self {
+                Self([0xFF; (SECTOR as usize) * 2])
+            }
+        }
+        impl ErrorType for MockFlash {
+            type Error = MockFlashErr;
+        }
+        impl ReadNorFlash for MockFlash {
+            const READ_SIZE: usize = 1;
+            fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+                bytes.copy_from_slice(&self.0[offset as usize..offset as usize + bytes.len()]);
+                Ok(())
+            }
+            fn capacity(&self) -> usize {
+                self.0.len()
+            }
+        }
+        impl NorFlash for MockFlash {
+            const WRITE_SIZE: usize = 4;
+            const ERASE_SIZE: usize = SECTOR as usize;
+            fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+                self.0[from as usize..to as usize].fill(0xFF);
+                Ok(())
+            }
+            fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+                for (d, &s) in self.0[offset as usize..offset as usize + bytes.len()]
+                    .iter_mut()
+                    .zip(bytes)
+                {
+                    *d &= s;
+                }
+                Ok(())
+            }
+        }
+
+        fn bond_from_record(rec: &BondRecord) -> BondInformation {
+            let kind = if rec.addr_kind & 1 != 0 {
+                AddrKind::RANDOM
+            } else {
+                AddrKind::PUBLIC
+            };
+            let identity = Identity {
+                addr: Address::new(kind, BdAddr::new(rec.addr)),
+                irk: rec.irk.and_then(IdentityResolvingKey::from_le_bytes),
+            };
+            let sec = match rec.security_level {
+                2 => SecurityLevel::EncryptedAuthenticated,
+                1 => SecurityLevel::Encrypted,
+                _ => SecurityLevel::NoEncryption,
+            };
+            BondInformation::new(identity, LongTermKey::from_le_bytes(rec.ltk), sec, rec.is_bonded)
+        }
+
+        fn record_from_bond(bond: &BondInformation) -> BondRecord {
+            let sec = match bond.security_level {
+                SecurityLevel::EncryptedAuthenticated => 2,
+                SecurityLevel::Encrypted => 1,
+                SecurityLevel::NoEncryption => 0,
+            };
+            let mut rec = BondRecord::new_lesc(
+                bond.identity.addr.kind.into_inner(),
+                bond.identity.addr.addr.into_inner(),
+                bond.ltk.to_le_bytes(),
+                bond.identity.irk.map(|k| k.0.get().to_le_bytes()),
+                sec,
+            );
+            rec.is_bonded = bond.is_bonded;
+            rec
+        }
+
+        #[gatt_server]
+        struct PairedServer {
+            battery: BatteryService,
+        }
+
+        #[gatt_service(uuid = service::BATTERY)]
+        struct BatteryService {
+            #[characteristic(uuid = characteristic::BATTERY_LEVEL, read, write)]
+            level: u8,
+        }
+
+        fn noop_waker() -> Waker {
+            const VTABLE: RawWakerVTable = RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+            unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+        }
+
+        /// Runs one full Central ↔ Peripheral session over two real `PhyHciState`s
+        /// linked by a `CentralConn` ↔ `PeripheralConn` AES-CCM virtual air bridge.
+        fn run_session(
+            periph_flash: MockFlash,
+            central_flash: MockFlash,
+            initial_battery: u8,
+            write_battery: u8,
+        ) -> (MockFlash, MockFlash, (bool, bool), (bool, bool), usize) {
+            let periph_mac = [0x11, 0x22, 0x33, 0x44, 0x55, 0xC6];
+            let central_mac = [0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xD6];
+
+            let periph_state = PhyHciState::new();
+            let central_state = PhyHciState::new();
+            let (p_transport, mut p_phy) = periph_state.split(periph_mac);
+            let (c_transport, mut c_phy) = central_state.split(central_mac);
+
+            let p_ctrl: ExternalController<_, 4> = ExternalController::new(p_transport);
+            let c_ctrl: ExternalController<_, 4> = ExternalController::new(c_transport);
+
+            let mut p_res: HostResources<DefaultPacketPool, 1, 2, 1, 8> = HostResources::new();
+            let mut c_res: HostResources<DefaultPacketPool, 1, 2, 1, 8> = HostResources::new();
+
+            let p_stack = trouble_host::new(p_ctrl, &mut p_res)
+                .set_random_address(Address::random(periph_mac))
+                .set_io_capabilities(IoCapabilities::NoInputNoOutput)
+                .build();
+            let c_stack = trouble_host::new(c_ctrl, &mut c_res)
+                .set_random_address(Address::random(central_mac))
+                .set_io_capabilities(IoCapabilities::NoInputNoOutput)
+                .build();
+
+            let mut p_bonds = BondStore::open(periph_flash, 0, SECTOR).unwrap();
+            let mut c_bonds = BondStore::open(central_flash, 0, SECTOR).unwrap();
+            for rec in p_bonds.iter() {
+                p_stack.add_bond_information(bond_from_record(rec)).unwrap();
+            }
+            for rec in c_bonds.iter() {
+                c_stack.add_bond_information(bond_from_record(rec)).unwrap();
+            }
+
+            let mut p_runner = p_stack.runner();
+            let mut c_runner = c_stack.runner();
+            let mut peripheral = p_stack.peripheral();
+            let mut central = c_stack.central();
+
+            let server = PairedServer::new_with_config(GapConfig::Peripheral(PeripheralConfig {
+                name: "PHY-SEC",
+                appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
+            }))
+            .unwrap();
+            server.set(&server.battery.level, &initial_battery).unwrap();
+
+            let p_paired = Cell::new(false);
+            let p_encrypted = Cell::new(false);
+            let p_saved_bond: Cell<Option<BondRecord>> = Cell::new(None);
+            let c_paired = Cell::new(false);
+            let c_encrypted = Cell::new(false);
+            let c_saved_bond: Cell<Option<BondRecord>> = Cell::new(None);
+            let c_read_val = Cell::new(None::<u8>);
+
+            let mut adv_data = [0u8; 31];
+            let adv_len = AdStructure::encode_slice(
+                &[
+                    AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
+                    AdStructure::CompleteLocalName(b"PHY-SEC"),
+                ],
+                &mut adv_data,
+            )
+            .unwrap();
+
+            let mut p_run_fut = pin!(p_runner.run());
+            let mut c_run_fut = pin!(c_runner.run());
+
+            let mut p_app_fut = pin!(async {
+                let advertiser = peripheral
+                    .advertise(
+                        &Default::default(),
+                        Advertisement::ConnectableScannableUndirected {
+                            adv_data: &adv_data[..adv_len],
+                            scan_data: &[],
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let conn = advertiser.accept().await.unwrap();
+                conn.set_bondable(true).unwrap();
+                let gatt = conn.with_attribute_server(&server).unwrap();
+                loop {
+                    match gatt.next().await {
+                        GattConnectionEvent::PairingComplete { security_level, bond } => {
+                            assert_eq!(security_level, SecurityLevel::Encrypted);
+                            p_paired.set(true);
+                            if let Some(b) = bond {
+                                p_saved_bond.set(Some(record_from_bond(&b)));
+                            }
+                        }
+                        GattConnectionEvent::Encrypted { security_level, .. } => {
+                            assert_eq!(security_level, SecurityLevel::Encrypted);
+                            p_encrypted.set(true);
+                        }
+                        GattConnectionEvent::Gatt { event } => {
+                            event.accept().unwrap().send().await;
+                        }
+                        GattConnectionEvent::Disconnected { .. } => break,
+                        _ => {}
+                    }
+                }
+            });
+
+            let target = [Address::random(periph_mac)];
+            let mut c_app_fut = pin!(async {
+                let cfg = ConnectConfig {
+                    connect_params: Default::default(),
+                    scan_config: ScanConfig {
+                        filter_accept_list: &target,
+                        ..Default::default()
+                    },
+                };
+                let conn = central.connect(&cfg).await.unwrap();
+                conn.set_bondable(true).unwrap();
+                conn.request_security().unwrap();
+                loop {
+                    match conn.next().await {
+                        ConnectionEvent::PairingComplete { security_level, bond } => {
+                            assert_eq!(security_level, SecurityLevel::Encrypted);
+                            c_paired.set(true);
+                            if let Some(b) = bond {
+                                c_saved_bond.set(Some(record_from_bond(&b)));
+                            }
+                        }
+                        ConnectionEvent::Encrypted { security_level, .. } => {
+                            assert_eq!(security_level, SecurityLevel::Encrypted);
+                            c_encrypted.set(true);
+                            break;
+                        }
+                        ConnectionEvent::PairingFailed(e) => panic!("pairing failed: {e:?}"),
+                        ConnectionEvent::Disconnected { reason } => panic!("unexpected disconnect: {reason:?}"),
+                        _ => {}
+                    }
+                }
+
+                // Now perform GATT discovery, read, and write over the AES-CCM encrypted link!
+                let client = GattClient::<_, _, 4>::new(&c_stack, &conn).await.unwrap();
+                let gatt_ops = async {
+                    let svcs = client.services_by_uuid(&Uuid::new_short(0x180F)).await.unwrap();
+                    let svc = svcs.first().expect("battery service");
+                    let chr = client
+                        .characteristic_by_uuid::<u8>(svc, &Uuid::new_short(0x2A19))
+                        .await
+                        .unwrap();
+                    let mut buf = [0u8; 4];
+                    let n = client.read_characteristic(&chr, &mut buf).await.unwrap();
+                    assert_eq!(n, 1);
+                    c_read_val.set(Some(buf[0]));
+                    client.write_characteristic(&chr, &[write_battery]).await.unwrap();
+                };
+                let _ = embassy_futures::select::select(client.task(), gatt_ops).await;
+                conn.disconnect();
+            });
+
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut aes: fn(&[u8; 16], &[u8; 16]) -> [u8; 16] = super::super::ccm::test_aes::encrypt_block;
+            let mut rand_counter = 0x1357_9BDF_2468_ACE0u64;
+            let mut next_rand = || {
+                rand_counter = rand_counter.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                rand_counter
+            };
+
+            let mut p_done = false;
+            let mut c_done = false;
+            let mut link_ever_encrypted = false;
+            let mut smp_pdu_count = 0usize;
+
+            for _ in 0..800 {
+                let _ = p_run_fut.as_mut().poll(&mut cx);
+                let _ = c_run_fut.as_mut().poll(&mut cx);
+                if !p_done && p_app_fut.as_mut().poll(&mut cx).is_ready() {
+                    p_done = true;
+                }
+                if !c_done && c_app_fut.as_mut().poll(&mut cx).is_ready() {
+                    c_done = true;
+                }
+
+                // Process host->controller HCI frames on both controllers.
+                for phy in [&mut p_phy, &mut c_phy] {
+                    while let Ok(frame) = phy.state.h2c.try_receive() {
+                        match frame.kind {
+                            PacketKind::Cmd => {
+                                let (rep, act) =
+                                    phy.core
+                                        .handle_command_with_aes(frame.as_bytes(), &mut next_rand, Some(&mut aes));
+                                match act {
+                                    HciAction::Reset => phy.conn = None,
+                                    HciAction::Disconnect(r) => {
+                                        if let Some(conn) = phy.conn.as_mut() {
+                                            let _ = conn.terminate(r);
+                                        }
+                                    }
+                                    HciAction::EnableEncryption { rand, ediv, ltk } => {
+                                        if let Some(ActiveConn::Central(c)) = phy.conn.as_mut() {
+                                            c.start_encryption(&ltk, rand, ediv).unwrap();
+                                        }
+                                    }
+                                    HciAction::LtkReply(ltk) => {
+                                        if let Some(ActiveConn::Peripheral(p)) = phy.conn.as_mut() {
+                                            p.supply_ltk(&mut aes, &ltk).unwrap();
+                                        }
+                                    }
+                                    HciAction::LtkNegReply => {
+                                        if let Some(ActiveConn::Peripheral(p)) = phy.conn.as_mut() {
+                                            p.reject_ltk().unwrap();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                let _ = phy.state.c2h.try_send(rep);
+                            }
+                            PacketKind::AclData => {
+                                if let Some((h, llid, payload)) = HciCore::parse_acl(frame.as_bytes())
+                                    && phy.core.conn_handle == Some(h)
+                                    && let Some(conn) = phy.conn.as_mut()
+                                {
+                                    conn.queue_acl(llid, payload).unwrap();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // Air bridge: connect Central initiating to Peripheral advertising!
+                if p_phy.conn.is_none()
+                    && c_phy.conn.is_none()
+                    && p_phy.core.adv_enabled
+                    && let Some(params) = c_phy.core.initiating
+                {
+                    let (adv, _) = p_phy.core.build_adv_pdus();
+                    if params.use_accept_list || adv.addr() == params.peer_addr {
+                        let mut ind = c_phy.core.build_connect_ind(&params, 0xCAFE_BABE);
+                        ind.adv_addr = adv.addr();
+                        ind.adv_random = p_phy.core.own_addr_random;
+                        p_phy.core.adv_enabled = false;
+                        c_phy.core.initiating = None;
+                        p_phy.core.conn_handle = Some(PERIPHERAL_CONN_HANDLE);
+                        c_phy.core.conn_handle = Some(PERIPHERAL_CONN_HANDLE);
+                        p_phy.conn = Some(ActiveConn::Peripheral(PeripheralConn::new(&ind, 0).unwrap()));
+                        c_phy.conn = Some(ActiveConn::Central(CentralConn::new(&ind, 0).unwrap()));
+                        p_phy
+                            .state
+                            .c2h
+                            .try_send(HciFrame::le_connection_complete(PERIPHERAL_CONN_HANDLE, &ind))
+                            .unwrap();
+                        c_phy
+                            .state
+                            .c2h
+                            .try_send(HciFrame::le_connection_complete_central(PERIPHERAL_CONN_HANDLE, &ind))
+                            .unwrap();
+                    }
+                }
+
+                // Air bridge: pump encrypted/plaintext LL PDUs between CentralConn and PeripheralConn!
+                if let (Some(ActiveConn::Central(c_conn)), Some(ActiveConn::Peripheral(p_conn))) =
+                    (c_phy.conn.as_mut(), p_phy.conn.as_mut())
+                {
+                    if c_conn.is_encrypted() && p_conn.is_encrypted() {
+                        link_ever_encrypted = true;
+                    }
+                    let mut disconnect_reason: Option<u8> = None;
+
+                    if let Some((hdr, len, data, acked_acl, local_term)) = c_conn.take_next_tx_wire(Some(&mut aes)) {
+                        if acked_acl {
+                            let _ = c_phy
+                                .state
+                                .c2h
+                                .try_send(HciFrame::num_completed_packets(PERIPHERAL_CONN_HANDLE, 1));
+                        }
+                        match p_conn.deliver_rx_wire(hdr, &data[..usize::from(len)], Some(&mut aes)) {
+                            Ok((acl, enc_ev)) => {
+                                if let Some(ev) = enc_ev {
+                                    match ev {
+                                        EncEvent::LtkRequest { rand, ediv } => {
+                                            let _ = p_phy.state.c2h.try_send(HciFrame::le_ltk_request(
+                                                PERIPHERAL_CONN_HANDLE,
+                                                rand,
+                                                ediv,
+                                            ));
+                                        }
+                                        EncEvent::EncryptionChanged(en) => {
+                                            let _ = p_phy.state.c2h.try_send(HciFrame::encryption_change(
+                                                PERIPHERAL_CONN_HANDLE,
+                                                STATUS_SUCCESS,
+                                                en,
+                                            ));
+                                        }
+                                        EncEvent::KeyRefreshed => {
+                                            let _ =
+                                                p_phy.state.c2h.try_send(HciFrame::encryption_key_refresh_complete(
+                                                    PERIPHERAL_CONN_HANDLE,
+                                                    STATUS_SUCCESS,
+                                                ));
+                                        }
+                                        EncEvent::Error(e) => {
+                                            let _ = p_phy.state.c2h.try_send(HciFrame::encryption_change(
+                                                PERIPHERAL_CONN_HANDLE,
+                                                e,
+                                                false,
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(pdu) = acl {
+                                    let pl = pdu.payload();
+                                    if pl.len() >= 4 && u16::from_le_bytes([pl[2], pl[3]]) == 0x0006 {
+                                        smp_pdu_count += 1;
+                                    }
+                                    let _ = p_phy
+                                        .state
+                                        .c2h
+                                        .try_send(HciFrame::acl_from_rx(PERIPHERAL_CONN_HANDLE, &pdu));
+                                }
+                            }
+                            Err(ConnError::Terminated(r)) => disconnect_reason = Some(r),
+                            Err(e) => panic!("peripheral rx error: {e:?}"),
+                        }
+                        if let Some(r) = local_term {
+                            disconnect_reason = Some(r);
+                        }
+                    }
+
+                    if disconnect_reason.is_none()
+                        && let Some((hdr, len, data, acked_acl, local_term)) = p_conn.take_next_tx_wire(Some(&mut aes))
+                    {
+                        if acked_acl {
+                            let _ = p_phy
+                                .state
+                                .c2h
+                                .try_send(HciFrame::num_completed_packets(PERIPHERAL_CONN_HANDLE, 1));
+                        }
+                        match c_conn.deliver_rx_wire(hdr, &data[..usize::from(len)], Some(&mut aes)) {
+                            Ok((acl, enc_ev)) => {
+                                if let Some(ev) = enc_ev {
+                                    match ev {
+                                        EncEvent::EncryptionChanged(en) => {
+                                            let _ = c_phy.state.c2h.try_send(HciFrame::encryption_change(
+                                                PERIPHERAL_CONN_HANDLE,
+                                                STATUS_SUCCESS,
+                                                en,
+                                            ));
+                                        }
+                                        EncEvent::KeyRefreshed => {
+                                            let _ =
+                                                c_phy.state.c2h.try_send(HciFrame::encryption_key_refresh_complete(
+                                                    PERIPHERAL_CONN_HANDLE,
+                                                    STATUS_SUCCESS,
+                                                ));
+                                        }
+                                        EncEvent::Error(e) => {
+                                            let _ = c_phy.state.c2h.try_send(HciFrame::encryption_change(
+                                                PERIPHERAL_CONN_HANDLE,
+                                                e,
+                                                false,
+                                            ));
+                                        }
+                                        EncEvent::LtkRequest { .. } => {}
+                                    }
+                                }
+                                if let Some(pdu) = acl {
+                                    let _ = c_phy
+                                        .state
+                                        .c2h
+                                        .try_send(HciFrame::acl_from_rx(PERIPHERAL_CONN_HANDLE, &pdu));
+                                }
+                            }
+                            Err(ConnError::Terminated(r)) => disconnect_reason = Some(r),
+                            Err(e) => panic!("central rx error: {e:?}"),
+                        }
+                        if let Some(r) = local_term {
+                            disconnect_reason = Some(r);
+                        }
+                    }
+
+                    if let Some(r) = disconnect_reason {
+                        p_phy.conn = None;
+                        c_phy.conn = None;
+                        p_phy.core.conn_handle = None;
+                        c_phy.core.conn_handle = None;
+                        let _ = p_phy
+                            .state
+                            .c2h
+                            .try_send(HciFrame::disconnection_complete(PERIPHERAL_CONN_HANDLE, r));
+                        let _ = c_phy
+                            .state
+                            .c2h
+                            .try_send(HciFrame::disconnection_complete(PERIPHERAL_CONN_HANDLE, r));
+                    }
+                }
+
+                if p_done && c_done {
+                    break;
+                }
+            }
+
+            assert!(p_done, "peripheral task should finish cleanly");
+            assert!(c_done, "central task should finish cleanly");
+            assert!(link_ever_encrypted, "Link Layer AES-CCM encryption must be active");
+            assert_eq!(c_read_val.get(), Some(initial_battery));
+            assert_eq!(server.get(&server.battery.level).unwrap(), write_battery);
+
+            if let Some(rec) = p_saved_bond.get() {
+                p_bonds.upsert(rec).unwrap();
+            }
+            if let Some(rec) = c_saved_bond.get() {
+                c_bonds.upsert(rec).unwrap();
+            }
+
+            (
+                p_bonds.into_inner(),
+                c_bonds.into_inner(),
+                (p_paired.get(), c_paired.get()),
+                (p_encrypted.get(), c_encrypted.get()),
+                smp_pdu_count,
+            )
+        }
+
+        // Session 1: fresh flash -> full LESC P-256 ECDH pairing + bonding + encrypted GATT Read/Write.
+        let (p_flash, c_flash, paired1, encrypted1, smp1) = run_session(MockFlash::new(), MockFlash::new(), 88, 42);
+        assert_eq!(paired1, (true, true), "first session must complete LESC pairing");
+        assert_eq!(encrypted1, (true, true), "first session must encrypt both peers");
+        assert!(smp1 >= 4, "first session must exchange LESC SMP PDUs (saw {smp1})");
+
+        // Verify both flash BondStores durably contain the exact same LTK!
+        let p_store = BondStore::open(p_flash, 0, SECTOR).unwrap();
+        let c_store = BondStore::open(c_flash, 0, SECTOR).unwrap();
+        assert_eq!(p_store.len(), 1);
+        assert_eq!(c_store.len(), 1);
+        assert_eq!(
+            p_store.iter().next().unwrap().ltk,
+            c_store.iter().next().unwrap().ltk,
+            "Central and Peripheral must persist identical LESC LTK in flash"
+        );
+        let p_flash = p_store.into_inner();
+        let c_flash = c_store.into_inner();
+
+        // Session 2: cold reboot -> reload bonds from flash -> reconnect encrypted WITHOUT re-pairing!
+        let (_, _, paired2, encrypted2, smp2) = run_session(p_flash, c_flash, 73, 19);
+        assert_eq!(smp2, 0, "reconnecting bonded peers must send ZERO SMP pairing PDUs");
+        assert!(!paired2.0, "peripheral must not run pairing on bonded reconnect");
+        assert_eq!(encrypted2, (true, true), "both peers must re-encrypt from flash LTK");
     }
 }
