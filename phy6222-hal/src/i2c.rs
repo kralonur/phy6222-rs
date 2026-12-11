@@ -1,4 +1,4 @@
-//! Blocking and interrupt-driven I2C master (DesignWare APB I2C, 8-entry FIFOs).
+//! Blocking and interrupt-driven I2C master and slave (DesignWare APB I2C, 8-entry FIFOs).
 //!
 //! The controller sends STOP when it runs out of TX commands. The blocking
 //! driver masks interrupts while feeding the FIFOs. The async driver wakes
@@ -677,6 +677,313 @@ impl<M> embedded_hal::i2c::ErrorType for I2c<'_, M> {
     type Error = Error;
 }
 
+/// I2C slave configuration (7-bit addressing).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SlaveConfig {
+    /// 7-bit I2C slave address (`0x08..=0x77`).
+    pub address: SevenBitAddress,
+    /// Enable internal weak pull-ups on SCL and SDA (external pull-ups are
+    /// still recommended).
+    pub pull_up: bool,
+}
+
+impl Default for SlaveConfig {
+    fn default() -> Self {
+        Self {
+            address: 0x42,
+            pull_up: true,
+        }
+    }
+}
+
+/// Returns `true` for standard non-reserved 7-bit I2C slave addresses (`0x08..=0x77`).
+pub const fn is_valid_slave_address(addr: u8) -> bool {
+    addr >= 0x08 && addr <= 0x77
+}
+
+fn slave_con_reg() -> pac::i2c::regs::Con {
+    let mut con = pac::i2c::regs::Con::default();
+    con.set_master_mode(false);
+    con.set_slave_disable(false);
+    con.set_speed(pac::i2c::vals::Speed::FAST);
+    con
+}
+
+/// Command received by [`I2cSlave`] from a bus master.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum SlaveCommand {
+    /// Master wrote `usize` bytes into the caller's buffer (followed by STOP or repeated START).
+    Write(usize),
+    /// Master issued a read request; call `respond_to_read*` to stream response bytes.
+    Read,
+    /// Master wrote `usize` bytes into the caller's buffer and then issued a
+    /// repeated START read; call `respond_to_read*` to answer it.
+    WriteRead(usize),
+}
+
+/// 7-bit I2C slave (DesignWare APB I2C), blocking or interrupt-driven.
+pub struct I2cSlave<'d, M = Blocking> {
+    regs: pac::i2c::I2c,
+    scl: Peri<'d, crate::gpio::AnyPin>,
+    sda: Peri<'d, crate::gpio::AnyPin>,
+    disable_clock: fn(),
+    irq: Option<Irq>,
+    _mode: PhantomData<M>,
+}
+
+impl<'d> I2cSlave<'d, Blocking> {
+    /// Initializes a blocking I2C slave at `config.address` (`0x08..=0x77`).
+    pub fn new<T: Instance>(
+        p: Peri<'d, T>,
+        scl: Peri<'d, impl Pin>,
+        sda: Peri<'d, impl Pin>,
+        config: SlaveConfig,
+    ) -> Result<Self, Error> {
+        Self::new_inner(p, scl.into(), sda.into(), config, None)
+    }
+}
+
+impl<'d> I2cSlave<'d, Async> {
+    /// Initializes an interrupt-driven async I2C slave at `config.address` (`0x08..=0x77`).
+    pub fn new_async<T: Instance>(
+        p: Peri<'d, T>,
+        _irq: impl Binding<T::Interrupt, InterruptHandler<T>> + 'd,
+        scl: Peri<'d, impl Pin>,
+        sda: Peri<'d, impl Pin>,
+        config: SlaveConfig,
+    ) -> Result<Self, Error> {
+        Self::new_inner(
+            p,
+            scl.into(),
+            sda.into(),
+            config,
+            Some(Irq {
+                line: T::Interrupt::IRQ,
+                state: T::irq_state(),
+            }),
+        )
+    }
+
+    async fn wait_slave_irq(&self, mask: Intr) {
+        let r = self.regs;
+        let irq = self.irq.unwrap();
+        let mut armed = false;
+        poll_fn(|cx| {
+            if armed && r.intr_mask().read().0 == 0 {
+                return Poll::Ready(());
+            }
+            irq.state.register(cx.waker());
+            if !armed {
+                armed = true;
+                r.intr_mask().write_value(mask);
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+
+    /// Asynchronously waits for a bus master to address this slave.
+    ///
+    /// Incoming write bytes are stored in `rx_buf`; extra bytes beyond
+    /// `rx_buf.len()` are drained and discarded so the bus never stalls.
+    pub async fn listen_async(&mut self, rx_buf: &mut [u8]) -> Result<SlaveCommand, Error> {
+        let r = self.regs;
+        let mut received = 0usize;
+        let mut mask = Intr(0);
+        mask.set_rx_full(true);
+        mask.set_rd_req(true);
+        mask.set_stop_det(true);
+        mask.set_rx_over(true);
+
+        loop {
+            while r.status().read().rfne() {
+                let b = r.data_cmd().read().dat();
+                if received < rx_buf.len() {
+                    rx_buf[received] = b;
+                    received += 1;
+                }
+            }
+            let raw = r.raw_intr_stat().read();
+            if raw.rx_over() {
+                let _ = r.clr_rx_over().read();
+                return Err(Error::Overrun);
+            }
+            if raw.rd_req() {
+                return Ok(if received > 0 {
+                    SlaveCommand::WriteRead(received)
+                } else {
+                    SlaveCommand::Read
+                });
+            }
+            if raw.stop_det() {
+                let _ = r.clr_stop_det().read();
+                if received > 0 {
+                    return Ok(SlaveCommand::Write(received));
+                }
+            }
+            self.wait_slave_irq(mask).await;
+        }
+    }
+
+    /// Streams `data` to the bus master in response to [`SlaveCommand::Read`]
+    /// or [`SlaveCommand::WriteRead`]. Returns the number of bytes queued before
+    /// the master terminated the read (`RX_DONE` / `STOP_DET`).
+    pub async fn respond_to_read_async(&mut self, data: &[u8]) -> Result<usize, Error> {
+        let r = self.regs;
+        let mut sent = 0usize;
+        let mut mask = Intr(0);
+        mask.set_rd_req(true);
+        mask.set_rx_done(true);
+        mask.set_stop_det(true);
+        mask.set_tx_abrt(true);
+
+        loop {
+            let raw = r.raw_intr_stat().read();
+            if raw.tx_abrt() {
+                let _ = r.clr_tx_abrt().read();
+            }
+            if raw.rd_req() {
+                let byte = data.get(sent).copied().unwrap_or(0xFF);
+                let _ = r.clr_rd_req().read();
+                r.data_cmd().write(|w| w.set_dat(byte));
+                if sent < data.len() {
+                    sent += 1;
+                }
+            }
+            if raw.rx_done() || raw.stop_det() {
+                let _ = r.clr_rx_done().read();
+                let _ = r.clr_stop_det().read();
+                return Ok(sent);
+            }
+            self.wait_slave_irq(mask).await;
+        }
+    }
+}
+
+impl<'d, M> I2cSlave<'d, M> {
+    fn new_inner<T: Instance>(
+        _p: Peri<'d, T>,
+        scl: Peri<'d, crate::gpio::AnyPin>,
+        sda: Peri<'d, crate::gpio::AnyPin>,
+        config: SlaveConfig,
+        irq: Option<Irq>,
+    ) -> Result<Self, Error> {
+        if !is_valid_slave_address(config.address) {
+            return Err(Error::InvalidAddress);
+        }
+        if let Some(irq) = irq {
+            irq.line.disable();
+        }
+        T::enable_and_reset();
+
+        let pull = if config.pull_up { Pull::Up } else { Pull::None };
+        scl.set_pull(pull);
+        sda.set_pull(pull);
+        scl.set_function(T::SCL);
+        sda.set_function(T::SDA);
+
+        let r = T::regs();
+        r.enable().write_value(0);
+        r.intr_mask().write_value(Intr(0));
+        r.con().write_value(slave_con_reg());
+        r.sar().write_value(u32::from(config.address));
+        r.rx_tl().write_value(0);
+        r.tx_tl().write_value(0);
+        let _ = r.clr_intr().read();
+        r.enable().write_value(1);
+
+        if let Some(irq) = irq {
+            irq.line.set_priority(interrupt::Priority::P2);
+            irq.line.unpend();
+            unsafe { irq.line.enable() };
+        }
+        Ok(Self {
+            regs: r,
+            scl,
+            sda,
+            disable_clock: T::disable_clock,
+            irq,
+            _mode: PhantomData,
+        })
+    }
+
+    /// Blocking version of [`I2cSlave::listen_async`].
+    pub fn blocking_listen(&mut self, rx_buf: &mut [u8]) -> Result<SlaveCommand, Error> {
+        let r = self.regs;
+        let mut received = 0usize;
+        loop {
+            while r.status().read().rfne() {
+                let b = r.data_cmd().read().dat();
+                if received < rx_buf.len() {
+                    rx_buf[received] = b;
+                    received += 1;
+                }
+            }
+            let raw = r.raw_intr_stat().read();
+            if raw.rx_over() {
+                let _ = r.clr_rx_over().read();
+                return Err(Error::Overrun);
+            }
+            if raw.rd_req() {
+                return Ok(if received > 0 {
+                    SlaveCommand::WriteRead(received)
+                } else {
+                    SlaveCommand::Read
+                });
+            }
+            if raw.stop_det() {
+                let _ = r.clr_stop_det().read();
+                if received > 0 {
+                    return Ok(SlaveCommand::Write(received));
+                }
+            }
+        }
+    }
+
+    /// Blocking version of [`I2cSlave::respond_to_read_async`].
+    pub fn blocking_respond_to_read(&mut self, data: &[u8]) -> Result<usize, Error> {
+        let r = self.regs;
+        let mut sent = 0usize;
+        loop {
+            let raw = r.raw_intr_stat().read();
+            if raw.tx_abrt() {
+                let _ = r.clr_tx_abrt().read();
+            }
+            if raw.rd_req() {
+                let byte = data.get(sent).copied().unwrap_or(0xFF);
+                let _ = r.clr_rd_req().read();
+                r.data_cmd().write(|w| w.set_dat(byte));
+                if sent < data.len() {
+                    sent += 1;
+                }
+            }
+            if raw.rx_done() || raw.stop_det() {
+                let _ = r.clr_rx_done().read();
+                let _ = r.clr_stop_det().read();
+                return Ok(sent);
+            }
+        }
+    }
+}
+
+impl<M> Drop for I2cSlave<'_, M> {
+    fn drop(&mut self) {
+        self.regs.intr_mask().write_value(Intr(0));
+        self.regs.enable().write_value(0);
+        if let Some(irq) = self.irq {
+            irq.line.disable();
+            irq.line.unpend();
+            let _ = irq.state.take();
+        }
+        (self.disable_clock)();
+        self.scl.set_as_gpio();
+        self.sda.set_as_gpio();
+    }
+}
+
 impl<M> embedded_hal::i2c::I2c<SevenBitAddress> for I2c<'_, M> {
     fn transaction(&mut self, address: u8, operations: &mut [Operation<'_>]) -> Result<(), Error> {
         self.blocking_transaction(address, operations)
@@ -771,5 +1078,21 @@ mod tests {
         assert_eq!(decode_abort(TxAbrtSource(1 << 3)), Error::DataNack);
         assert_eq!(decode_abort(TxAbrtSource((1 << 12) | 1)), Error::ArbitrationLost);
         assert_eq!(decode_abort(TxAbrtSource(1 << 9)), Error::Abort(1 << 9));
+    }
+
+    #[test]
+    fn slave_address_validation_and_con_encoding() {
+        assert!(!is_valid_slave_address(0x00));
+        assert!(!is_valid_slave_address(0x07));
+        assert!(is_valid_slave_address(0x08));
+        assert!(is_valid_slave_address(0x42));
+        assert!(is_valid_slave_address(0x77));
+        assert!(!is_valid_slave_address(0x78));
+        assert!(!is_valid_slave_address(0xFF));
+
+        let con = slave_con_reg();
+        assert!(!con.master_mode());
+        assert!(!con.slave_disable());
+        assert!(con.speed() == pac::i2c::vals::Speed::FAST);
     }
 }
