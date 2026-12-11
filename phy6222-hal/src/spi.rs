@@ -9,6 +9,7 @@
 //! With the HAL's `time-driver` feature disabled, supply an external Embassy time
 //! driver and compatible timer queue.
 
+use crate::dma::{self, DmaChannel};
 use crate::gpio::{AnyPin, Pin, Pull, SealedPin};
 use crate::interrupt::InterruptExt;
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt};
@@ -72,13 +73,15 @@ pub enum Error {
     Fifo(u32),
     /// No FIFO progress, or the bus did not become idle, in time.
     Timeout,
+    /// A DMA transfer parameter was rejected (e.g. buffer outside SRAM).
+    Dma(dma::Error),
 }
 
 impl embedded_hal::spi::Error for Error {
     fn kind(&self) -> ErrorKind {
         match self {
             Self::Overrun => ErrorKind::Overrun,
-            Self::Fifo(_) | Self::Timeout => ErrorKind::Other,
+            Self::Fifo(_) | Self::Timeout | Self::Dma(_) => ErrorKind::Other,
         }
     }
 }
@@ -176,6 +179,7 @@ impl Irq {
 /// SPI master, implementing blocking `SpiBus` and, in [`Async`] mode, async `SpiBus`.
 pub struct Spi<'d, M = Blocking> {
     regs: pac::spi::Spi,
+    index: u8,
     pins: [Option<Peri<'d, AnyPin>>; 3],
     reset: fn(),
     disable_clock: fn(),
@@ -315,6 +319,7 @@ impl<'d, M> Spi<'d, M> {
         }
         Self {
             regs: r,
+            index: T::INDEX,
             pins: [Some(sck), Some(mosi), miso],
             reset: T::enable_and_reset,
             disable_clock: T::disable_clock,
@@ -322,6 +327,93 @@ impl<'d, M> Spi<'d, M> {
             timeout_us: config.timeout_us.clamp(1, MAX_TIMEOUT_US),
             _mode: PhantomData,
         }
+    }
+
+    fn tx_dma_request(&self) -> dma::TxRequest {
+        if self.index == 0 {
+            dma::TxRequest::Spi0
+        } else {
+            dma::TxRequest::Spi1
+        }
+    }
+
+    /// Streams `tx` (which must reside in main SRAM) over SPI using a blocking
+    /// DMA channel (TX-only mode; received bytes are ignored). Automatically
+    /// chunks buffers larger than `dma_ch.max_len()`.
+    pub fn blocking_write_dma<DM>(&mut self, dma_ch: &mut DmaChannel<'_, DM>, tx: &[u8]) -> Result<(), Error> {
+        if tx.is_empty() {
+            return Ok(());
+        }
+        let r = self.regs;
+        let saved_cr0 = r.cr0().read();
+        let baud = r.baudr().read();
+        let mut tx_cr0 = saved_cr0;
+        tx_cr0.set_tmod(pac::spi::vals::Tmod::TX);
+
+        let mut op = Operation::new(self);
+        configure(r, tx_cr0, baud);
+        r.dmatdlr().write_value(0);
+        r.dmacr().write_value(0x02); // TDMAE
+
+        let req = self.tx_dma_request();
+        let max = dma_ch.max_len();
+        for chunk in tx.chunks(max) {
+            unsafe { dma_ch.write_peripheral(req, chunk) }.map_err(Error::Dma)?;
+        }
+
+        let start = sys::fine_time();
+        while !is_idle(r)? {
+            if sys::fine_delta(sys::fine_time(), start) >= self.timeout_us {
+                return Err(Error::Timeout);
+            }
+        }
+        r.dmacr().write_value(0);
+        configure(r, saved_cr0, baud);
+        op.complete = true;
+        Ok(())
+    }
+
+    /// Streams `tx` (which must reside in main SRAM) over SPI using an async
+    /// DMA channel (`DMAC` interrupt-driven, TX-only mode; received bytes are
+    /// ignored). Automatically chunks buffers larger than `dma_ch.max_len()`.
+    pub async fn write_dma_async(&mut self, dma_ch: &mut DmaChannel<'_, dma::Async>, tx: &[u8]) -> Result<(), Error> {
+        if tx.is_empty() {
+            return Ok(());
+        }
+        let r = self.regs;
+        let saved_cr0 = r.cr0().read();
+        let baud = r.baudr().read();
+        let mut tx_cr0 = saved_cr0;
+        tx_cr0.set_tmod(pac::spi::vals::Tmod::TX);
+
+        let mut op = Operation::new(self);
+        configure(r, tx_cr0, baud);
+        r.dmatdlr().write_value(0);
+        r.dmacr().write_value(0x02); // TDMAE
+
+        let req = self.tx_dma_request();
+        let max = dma_ch.max_len();
+        for chunk in tx.chunks(max) {
+            unsafe { dma_ch.write_peripheral_async(req, chunk).await }.map_err(Error::Dma)?;
+        }
+
+        let timeout = Duration::from_micros(u64::from(self.timeout_us));
+        if !is_idle(r)? {
+            with_timeout(timeout, async {
+                loop {
+                    Timer::after_ticks(1).await;
+                    if is_idle(r)? {
+                        return Ok(());
+                    }
+                }
+            })
+            .await
+            .map_err(|_| Error::Timeout)??;
+        }
+        r.dmacr().write_value(0);
+        configure(r, saved_cr0, baud);
+        op.complete = true;
+        Ok(())
     }
 
     /// Clocks out `tx` while filling `rx`; the longer one sets the length
@@ -377,6 +469,7 @@ fn divider(pclk: u32, sck: u32) -> u32 {
 fn configure(r: pac::spi::Spi, cr0: pac::spi::regs::Cr0, baud: u32) {
     r.ssienr().write_value(0);
     r.imr().write_value(0);
+    r.dmacr().write_value(0);
     let _ = r.icr().read();
     r.cr0().write_value(cr0);
     r.baudr().write_value(baud);
@@ -453,8 +546,11 @@ impl Drop for Operation {
         let r = self.regs;
         let waker = critical_section::with(|cs| {
             r.imr().write_value(0);
+            r.dmacr().write_value(0);
             r.ssienr().write_value(0);
-            let (cr0, baud) = (r.cr0().read(), r.baudr().read());
+            let mut cr0 = r.cr0().read();
+            cr0.set_tmod(pac::spi::vals::Tmod::TX_RX);
+            let baud = r.baudr().read();
             (self.reset)();
             configure(r, cr0, baud);
             self.irq.and_then(|irq| {

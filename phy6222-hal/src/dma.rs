@@ -1,12 +1,13 @@
-//! Multi-channel blocking and interrupt-driven async DMA copies and fills in
-//! main SRAM (channels 0–3).
+//! Multi-channel blocking and interrupt-driven async DMA copies, fills, and
+//! peripheral transfers (M2M / M2P / P2M) across channels 0–3.
 //!
-//! Each channel supports single-block transfers of up to [`MAX_COPY_LEN`] items
-//! (2,047 bytes for byte operations or 2,047 words / 8,188 bytes for 32-bit
-//! word operations). Use [`Dma::new`] for blocking channel-0 transfers,
-//! [`Dma::new_async`] for `DMAC` interrupt-driven async transfers, and
-//! [`Dma::split`] to hand out all four independent hardware channels
-//! (`ch0`..=`ch3`) to concurrent Embassy tasks.
+//! Hardware single-block transfer limits (matching SDK `DMA_GET_MAX_TRANSPORT_SIZE`):
+//! - **Channel 0**: up to [`MAX_COPY_LEN`] items (2,047 bytes, or 2,047 `u32` words / 8,188 bytes).
+//! - **Channels 1–3**: up to [`MAX_COPY_LEN_CH1_3`] items (31 bytes, or 31 `u32` words / 124 bytes).
+//!
+//! Use [`Dma::new`] for blocking channel-0 transfers, [`Dma::new_async`] for
+//! `DMAC` interrupt-driven async transfers, and [`Dma::split`] to hand out all
+//! four independent hardware channels (`ch0`..=`ch3`) to concurrent Embassy tasks.
 //!
 //! Safety guarantee: a hardware error or timeout **after starting a transfer
 //! resets the SoC**, and dropping an in-flight async transfer waits for the
@@ -26,9 +27,17 @@ use embassy_hal_internal::drop::OnDrop;
 
 /// Number of hardware DMA channels exposed by the PHY6222 DMAC.
 pub const NUM_CHANNELS: usize = 4;
-/// Maximum number of items (bytes or 32-bit words) per single DMA transfer
-/// (the SDK's channel block limit).
+/// Maximum number of items (bytes or 32-bit words) per single transfer on
+/// channel 0 (11-bit `BLOCK_TS` counter).
 pub const MAX_COPY_LEN: usize = 0x7ff;
+/// Maximum number of items (bytes or 32-bit words) per single transfer on
+/// channels 1–3 (5-bit `BLOCK_TS` counter, matching SDK `DMA_GET_MAX_TRANSPORT_SIZE`).
+pub const MAX_COPY_LEN_CH1_3: usize = 0x1f;
+
+/// Returns the hardware single-block item limit for channel `ch` (`0..4`).
+pub const fn max_len_for_channel(ch: u8) -> usize {
+    if ch == 0 { MAX_COPY_LEN } else { MAX_COPY_LEN_CH1_3 }
+}
 
 // PHY6222 datasheet v1.2, figure 3: contiguous SRAM0, SRAM1 and SRAM2.
 const SRAM_START: usize = 0x1fff_0000;
@@ -48,17 +57,118 @@ const WIDTH_BYTE: u32 = 0;
 const WIDTH_WORD: u32 = 2;
 const INC_INCREMENT: u32 = 0;
 const INC_NO_CHANGE: u32 = 2;
+const TT_FC_M2M: u32 = 0;
+const TT_FC_M2P: u32 = 1;
+const TT_FC_P2M: u32 = 2;
 
-const fn ctl_m2m(width: u32, src_inc: u32, dst_inc: u32) -> u32 {
-    CTL_INT_EN | (width << 1) | (width << 4) | (dst_inc << 7) | (src_inc << 9)
+const fn ctl_cfg(width: u32, src_inc: u32, dst_inc: u32, tt_fc: u32) -> u32 {
+    CTL_INT_EN | (width << 1) | (width << 4) | (dst_inc << 7) | (src_inc << 9) | (tt_fc << 20)
 }
 
-const CTL_COPY_U8: u32 = ctl_m2m(WIDTH_BYTE, INC_INCREMENT, INC_INCREMENT);
-const CTL_COPY_U32: u32 = ctl_m2m(WIDTH_WORD, INC_INCREMENT, INC_INCREMENT);
-const CTL_FILL_U8: u32 = ctl_m2m(WIDTH_BYTE, INC_NO_CHANGE, INC_INCREMENT);
-const CTL_FILL_U32: u32 = ctl_m2m(WIDTH_WORD, INC_NO_CHANGE, INC_INCREMENT);
+const CTL_COPY_U8: u32 = ctl_cfg(WIDTH_BYTE, INC_INCREMENT, INC_INCREMENT, TT_FC_M2M);
+const CTL_COPY_U32: u32 = ctl_cfg(WIDTH_WORD, INC_INCREMENT, INC_INCREMENT, TT_FC_M2M);
+const CTL_FILL_U8: u32 = ctl_cfg(WIDTH_BYTE, INC_NO_CHANGE, INC_INCREMENT, TT_FC_M2M);
+const CTL_FILL_U32: u32 = ctl_cfg(WIDTH_WORD, INC_NO_CHANGE, INC_INCREMENT, TT_FC_M2M);
+const CTL_M2P_U8: u32 = ctl_cfg(WIDTH_BYTE, INC_INCREMENT, INC_NO_CHANGE, TT_FC_M2P);
+const CTL_P2M_U8: u32 = ctl_cfg(WIDTH_BYTE, INC_NO_CHANGE, INC_INCREMENT, TT_FC_P2M);
 
 const CFG_H_PERIPHERALS: u32 = 0x1ff << 7;
+
+/// Hardware memory-to-peripheral (TX) DMA handshake request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum TxRequest {
+    /// `SPI0` transmit data register (`0x4000_6060`, handshake ID 0).
+    Spi0,
+    /// `SPI1` transmit data register (`0x4000_7060`, handshake ID 2).
+    Spi1,
+    /// `I2C0` data/command register (`0x4000_5010`, handshake ID 8).
+    I2c0,
+    /// `I2C1` data/command register (`0x4000_5810`, handshake ID 10).
+    I2c1,
+    /// `UART0` transmit holding register (`0x4000_4000`, handshake ID 12).
+    Uart0,
+    /// `UART1` transmit holding register (`0x4000_9000`, handshake ID 14).
+    Uart1,
+}
+
+impl TxRequest {
+    /// Hardware destination peripheral handshake index (`DMA_CONN_*_Tx - 1`).
+    pub const fn hw_id(self) -> u8 {
+        match self {
+            Self::Spi0 => 0,
+            Self::Spi1 => 2,
+            Self::I2c0 => 8,
+            Self::I2c1 => 10,
+            Self::Uart0 => 12,
+            Self::Uart1 => 14,
+        }
+    }
+
+    /// Fixed peripheral FIFO address (`DAR` target).
+    pub const fn fifo_addr(self) -> u32 {
+        match self {
+            Self::Spi0 => 0x4000_6060,
+            Self::Spi1 => 0x4000_7060,
+            Self::I2c0 => 0x4000_5010,
+            Self::I2c1 => 0x4000_5810,
+            Self::Uart0 => 0x4000_4000,
+            Self::Uart1 => 0x4000_9000,
+        }
+    }
+
+    const fn cfg_h_bits(self) -> u32 {
+        ((self.hw_id() as u32 & 0x1F) << 4) << 7
+    }
+}
+
+/// Hardware peripheral-to-memory (RX) DMA handshake request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum RxRequest {
+    /// `SPI0` receive data register (`0x4000_6060`, handshake ID 1).
+    Spi0,
+    /// `SPI1` receive data register (`0x4000_7060`, handshake ID 3).
+    Spi1,
+    /// `I2C0` data/command register (`0x4000_5010`, handshake ID 9).
+    I2c0,
+    /// `I2C1` data/command register (`0x4000_5810`, handshake ID 11).
+    I2c1,
+    /// `UART0` receive buffer register (`0x4000_4000`, handshake ID 13).
+    Uart0,
+    /// `UART1` receive buffer register (`0x4000_9000`, handshake ID 15).
+    Uart1,
+}
+
+impl RxRequest {
+    /// Hardware source peripheral handshake index (`DMA_CONN_*_Rx - 1`).
+    pub const fn hw_id(self) -> u8 {
+        match self {
+            Self::Spi0 => 1,
+            Self::Spi1 => 3,
+            Self::I2c0 => 9,
+            Self::I2c1 => 11,
+            Self::Uart0 => 13,
+            Self::Uart1 => 15,
+        }
+    }
+
+    /// Fixed peripheral FIFO address (`SAR` source).
+    pub const fn fifo_addr(self) -> u32 {
+        match self {
+            Self::Spi0 => 0x4000_6060,
+            Self::Spi1 => 0x4000_7060,
+            Self::I2c0 => 0x4000_5010,
+            Self::I2c1 => 0x4000_5810,
+            Self::Uart0 => 0x4000_4000,
+            Self::Uart1 => 0x4000_9000,
+        }
+    }
+
+    const fn cfg_h_bits(self) -> u32 {
+        (self.hw_id() as u32 & 0x1F) << 7
+    }
+}
 
 // Bound the number of register observations without depending on a system
 // timer. This is a fault-detection budget, not a wall-clock timeout.
@@ -218,22 +328,35 @@ impl<'d, M> DmaChannel<'d, M> {
         self.ch
     }
 
-    /// Blocking byte copy in main SRAM (up to [`MAX_COPY_LEN`] bytes).
+    /// Maximum single-block item count for this channel (`2047` on channel 0,
+    /// `31` on channels 1–3).
+    pub const fn max_len(&self) -> usize {
+        max_len_for_channel(self.ch)
+    }
+
+    /// Blocking byte copy in main SRAM (up to [`Self::max_len`] bytes).
     pub fn copy(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(src_addr, src.len(), dst_addr, dst.len(), 1)?;
+        validate_copy(self.ch, src_addr, src.len(), dst_addr, dst.len(), 1)?;
         if src.is_empty() {
             return Ok(());
         }
-        transfer_blocking(self.ch, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U8)
+        transfer_blocking(
+            self.ch,
+            src_addr as u32,
+            dst_addr as u32,
+            src.len() as u32,
+            CTL_COPY_U8,
+            0,
+        )
     }
 
-    /// Blocking 32-bit word copy in main SRAM (up to [`MAX_COPY_LEN`] words / 8,188 bytes).
+    /// Blocking 32-bit word copy in main SRAM (up to [`Self::max_len`] words).
     pub fn copy_u32(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(src_addr, src.len(), dst_addr, dst.len(), 4)?;
+        validate_copy(self.ch, src_addr, src.len(), dst_addr, dst.len(), 4)?;
         if src.is_empty() {
             return Ok(());
         }
@@ -243,29 +366,37 @@ impl<'d, M> DmaChannel<'d, M> {
             dst_addr as u32,
             src.len() as u32,
             CTL_COPY_U32,
+            0,
         )
     }
 
-    /// Blocking byte fill in main SRAM (up to [`MAX_COPY_LEN`] bytes).
+    /// Blocking byte fill in main SRAM (up to [`Self::max_len`] bytes).
     pub fn fill(&mut self, value: u8, dst: &mut [u8]) -> Result<(), Error> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(src_addr, dst_addr, dst.len(), 1)?;
+        validate_fill(self.ch, src_addr, dst_addr, dst.len(), 1)?;
         if dst.is_empty() {
             return Ok(());
         }
-        let res = transfer_blocking(self.ch, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U8);
+        let res = transfer_blocking(
+            self.ch,
+            src_addr as u32,
+            dst_addr as u32,
+            dst.len() as u32,
+            CTL_FILL_U8,
+            0,
+        );
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
     }
 
-    /// Blocking 32-bit word fill in main SRAM (up to [`MAX_COPY_LEN`] words / 8,188 bytes).
+    /// Blocking 32-bit word fill in main SRAM (up to [`Self::max_len`] words).
     pub fn fill_u32(&mut self, value: u32, dst: &mut [u32]) -> Result<(), Error> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(src_addr, dst_addr, dst.len(), 4)?;
+        validate_fill(self.ch, src_addr, dst_addr, dst.len(), 4)?;
         if dst.is_empty() {
             return Ok(());
         }
@@ -275,33 +406,85 @@ impl<'d, M> DmaChannel<'d, M> {
             dst_addr as u32,
             dst.len() as u32,
             CTL_FILL_U32,
+            0,
         );
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
     }
+
+    /// Blocking memory-to-peripheral byte stream (M2P) from main SRAM to `req`'s
+    /// FIFO register (up to [`Self::max_len`] bytes).
+    ///
+    /// # Safety
+    /// The caller must own the target peripheral and have enabled its hardware
+    /// DMA TX request before calling this method.
+    pub unsafe fn write_peripheral(&mut self, req: TxRequest, src: &[u8]) -> Result<(), Error> {
+        let src_addr = src.as_ptr() as usize;
+        validate_buf(self.ch, src_addr, src.len())?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        transfer_blocking(
+            self.ch,
+            src_addr as u32,
+            req.fifo_addr(),
+            src.len() as u32,
+            CTL_M2P_U8,
+            req.cfg_h_bits(),
+        )
+    }
+
+    /// Blocking peripheral-to-memory byte stream (P2M) from `req`'s FIFO
+    /// register into main SRAM (up to [`Self::max_len`] bytes).
+    ///
+    /// # Safety
+    /// The caller must own the target peripheral and have enabled its hardware
+    /// DMA RX request before calling this method.
+    pub unsafe fn read_peripheral(&mut self, req: RxRequest, dst: &mut [u8]) -> Result<(), Error> {
+        let dst_addr = dst.as_mut_ptr() as usize;
+        validate_buf(self.ch, dst_addr, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        transfer_blocking(
+            self.ch,
+            req.fifo_addr(),
+            dst_addr as u32,
+            dst.len() as u32,
+            CTL_P2M_U8,
+            req.cfg_h_bits(),
+        )
+    }
 }
 
 impl DmaChannel<'_, Async> {
-    /// Interrupt-driven async byte copy in main SRAM (up to [`MAX_COPY_LEN`] bytes).
+    /// Interrupt-driven async byte copy in main SRAM (up to [`Self::max_len`] bytes).
     ///
     /// Cancellation-safe: dropping the future mid-transfer waits until the
     /// hardware channel finishes before releasing the borrowed slices.
     pub async fn copy_async(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(src_addr, src.len(), dst_addr, dst.len(), 1)?;
+        validate_copy(self.ch, src_addr, src.len(), dst_addr, dst.len(), 1)?;
         if src.is_empty() {
             return Ok(());
         }
-        transfer_async(self.ch, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U8).await
+        transfer_async(
+            self.ch,
+            src_addr as u32,
+            dst_addr as u32,
+            src.len() as u32,
+            CTL_COPY_U8,
+            0,
+        )
+        .await
     }
 
-    /// Interrupt-driven async 32-bit word copy in main SRAM (up to [`MAX_COPY_LEN`]
-    /// words / 8,188 bytes).
+    /// Interrupt-driven async 32-bit word copy in main SRAM (up to [`Self::max_len`] words).
     pub async fn copy_u32_async(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(src_addr, src.len(), dst_addr, dst.len(), 4)?;
+        validate_copy(self.ch, src_addr, src.len(), dst_addr, dst.len(), 4)?;
         if src.is_empty() {
             return Ok(());
         }
@@ -311,31 +494,39 @@ impl DmaChannel<'_, Async> {
             dst_addr as u32,
             src.len() as u32,
             CTL_COPY_U32,
+            0,
         )
         .await
     }
 
-    /// Interrupt-driven async byte fill in main SRAM (up to [`MAX_COPY_LEN`] bytes).
+    /// Interrupt-driven async byte fill in main SRAM (up to [`Self::max_len`] bytes).
     pub async fn fill_async(&mut self, value: u8, dst: &mut [u8]) -> Result<(), Error> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(src_addr, dst_addr, dst.len(), 1)?;
+        validate_fill(self.ch, src_addr, dst_addr, dst.len(), 1)?;
         if dst.is_empty() {
             return Ok(());
         }
-        let res = transfer_async(self.ch, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U8).await;
+        let res = transfer_async(
+            self.ch,
+            src_addr as u32,
+            dst_addr as u32,
+            dst.len() as u32,
+            CTL_FILL_U8,
+            0,
+        )
+        .await;
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
     }
 
-    /// Interrupt-driven async 32-bit word fill in main SRAM (up to [`MAX_COPY_LEN`]
-    /// words / 8,188 bytes).
+    /// Interrupt-driven async 32-bit word fill in main SRAM (up to [`Self::max_len`] words).
     pub async fn fill_u32_async(&mut self, value: u32, dst: &mut [u32]) -> Result<(), Error> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(src_addr, dst_addr, dst.len(), 4)?;
+        validate_fill(self.ch, src_addr, dst_addr, dst.len(), 4)?;
         if dst.is_empty() {
             return Ok(());
         }
@@ -345,10 +536,57 @@ impl DmaChannel<'_, Async> {
             dst_addr as u32,
             dst.len() as u32,
             CTL_FILL_U32,
+            0,
         )
         .await;
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
+    }
+
+    /// Interrupt-driven async memory-to-peripheral byte stream (M2P) from main
+    /// SRAM to `req`'s FIFO register (up to [`Self::max_len`] bytes).
+    ///
+    /// # Safety
+    /// The caller must own the target peripheral and have enabled its hardware
+    /// DMA TX request before awaiting this future.
+    pub async unsafe fn write_peripheral_async(&mut self, req: TxRequest, src: &[u8]) -> Result<(), Error> {
+        let src_addr = src.as_ptr() as usize;
+        validate_buf(self.ch, src_addr, src.len())?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        transfer_async(
+            self.ch,
+            src_addr as u32,
+            req.fifo_addr(),
+            src.len() as u32,
+            CTL_M2P_U8,
+            req.cfg_h_bits(),
+        )
+        .await
+    }
+
+    /// Interrupt-driven async peripheral-to-memory byte stream (P2M) from
+    /// `req`'s FIFO register into main SRAM (up to [`Self::max_len`] bytes).
+    ///
+    /// # Safety
+    /// The caller must own the target peripheral and have enabled its hardware
+    /// DMA RX request before awaiting this future.
+    pub async unsafe fn read_peripheral_async(&mut self, req: RxRequest, dst: &mut [u8]) -> Result<(), Error> {
+        let dst_addr = dst.as_mut_ptr() as usize;
+        validate_buf(self.ch, dst_addr, dst.len())?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        transfer_async(
+            self.ch,
+            req.fifo_addr(),
+            dst_addr as u32,
+            dst.len() as u32,
+            CTL_P2M_U8,
+            req.cfg_h_bits(),
+        )
+        .await
     }
 }
 
@@ -398,22 +636,22 @@ impl<'d> Dma<'d, Async> {
     pub async fn copy_async(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(src_addr, src.len(), dst_addr, dst.len(), 1)?;
+        validate_copy(0, src_addr, src.len(), dst_addr, dst.len(), 1)?;
         if src.is_empty() {
             return Ok(());
         }
-        transfer_async(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U8).await
+        transfer_async(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U8, 0).await
     }
 
     /// Interrupt-driven async 32-bit word copy on channel 0 (up to [`MAX_COPY_LEN`] words).
     pub async fn copy_u32_async(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(src_addr, src.len(), dst_addr, dst.len(), 4)?;
+        validate_copy(0, src_addr, src.len(), dst_addr, dst.len(), 4)?;
         if src.is_empty() {
             return Ok(());
         }
-        transfer_async(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U32).await
+        transfer_async(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U32, 0).await
     }
 
     /// Interrupt-driven async byte fill on channel 0 (up to [`MAX_COPY_LEN`] bytes).
@@ -421,11 +659,11 @@ impl<'d> Dma<'d, Async> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(src_addr, dst_addr, dst.len(), 1)?;
+        validate_fill(0, src_addr, dst_addr, dst.len(), 1)?;
         if dst.is_empty() {
             return Ok(());
         }
-        let res = transfer_async(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U8).await;
+        let res = transfer_async(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U8, 0).await;
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
     }
@@ -435,11 +673,11 @@ impl<'d> Dma<'d, Async> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(src_addr, dst_addr, dst.len(), 4)?;
+        validate_fill(0, src_addr, dst_addr, dst.len(), 4)?;
         if dst.is_empty() {
             return Ok(());
         }
-        let res = transfer_async(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U32).await;
+        let res = transfer_async(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U32, 0).await;
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
     }
@@ -483,11 +721,11 @@ impl<'d, M> Dma<'d, M> {
     pub fn copy(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(src_addr, src.len(), dst_addr, dst.len(), 1)?;
+        validate_copy(0, src_addr, src.len(), dst_addr, dst.len(), 1)?;
         if src.is_empty() {
             return Ok(());
         }
-        transfer_blocking(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U8)
+        transfer_blocking(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U8, 0)
     }
 
     /// Copy equal-length 32-bit word slices in main SRAM, up to [`MAX_COPY_LEN`]
@@ -495,11 +733,11 @@ impl<'d, M> Dma<'d, M> {
     pub fn copy_u32(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(src_addr, src.len(), dst_addr, dst.len(), 4)?;
+        validate_copy(0, src_addr, src.len(), dst_addr, dst.len(), 4)?;
         if src.is_empty() {
             return Ok(());
         }
-        transfer_blocking(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U32)
+        transfer_blocking(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U32, 0)
     }
 
     /// Fill `dst` (in main SRAM, up to [`MAX_COPY_LEN`] bytes) with `value`
@@ -508,11 +746,11 @@ impl<'d, M> Dma<'d, M> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(src_addr, dst_addr, dst.len(), 1)?;
+        validate_fill(0, src_addr, dst_addr, dst.len(), 1)?;
         if dst.is_empty() {
             return Ok(());
         }
-        let res = transfer_blocking(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U8);
+        let res = transfer_blocking(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U8, 0);
         // Keep `pattern` materialized in SRAM until after DMA completes.
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
@@ -524,11 +762,11 @@ impl<'d, M> Dma<'d, M> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(src_addr, dst_addr, dst.len(), 4)?;
+        validate_fill(0, src_addr, dst_addr, dst.len(), 4)?;
         if dst.is_empty() {
             return Ok(());
         }
-        let res = transfer_blocking(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U32);
+        let res = transfer_blocking(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U32, 0);
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
     }
@@ -560,7 +798,7 @@ fn init_dmac() {
     d.mask_err().write_value(ALL_CHANNELS_WE);
 }
 
-fn program_channel(ch: u8, src_addr: u32, dst_addr: u32, count: u32, ctl: u32) -> Result<(), Error> {
+fn program_channel(ch: u8, src_addr: u32, dst_addr: u32, count: u32, ctl: u32, cfg_h_periph: u32) -> Result<(), Error> {
     let d = pac::DMAC;
     let bit = ch_bit(ch);
     if d.ch_en().read() & bit != 0 {
@@ -576,8 +814,9 @@ fn program_channel(ch: u8, src_addr: u32, dst_addr: u32, count: u32, ctl: u32) -
     reg.dar().write_value(dst_addr);
     reg.llp().write_value(0);
     reg.ctl_h().write_value(count);
-    // Clear both peripheral-select fields and preserve the other reset settings.
-    reg.cfg_h().modify(|w| *w &= !CFG_H_PERIPHERALS);
+    // Program peripheral-select bits [15:7] while preserving other reset settings.
+    reg.cfg_h()
+        .modify(|w| *w = (*w & !CFG_H_PERIPHERALS) | (cfg_h_periph & CFG_H_PERIPHERALS));
     reg.cfg().write_value(0);
     reg.ctl().write_value(ctl);
     Ok(())
@@ -593,14 +832,21 @@ fn finish_channel(ch: u8) {
     cortex_m::asm::dmb();
 }
 
-fn transfer_blocking(ch: u8, src_addr: u32, dst_addr: u32, count: u32, ctl: u32) -> Result<(), Error> {
+fn transfer_blocking(
+    ch: u8,
+    src_addr: u32,
+    dst_addr: u32,
+    count: u32,
+    ctl: u32,
+    cfg_h_periph: u32,
+) -> Result<(), Error> {
     let d = pac::DMAC;
     let bit = ch_bit(ch);
     let we = ch_we(ch);
     // Ensure IRQ is masked for this channel during blocking polling.
     d.mask_tfr().write_value(we);
     d.mask_err().write_value(we);
-    program_channel(ch, src_addr, dst_addr, count, ctl)?;
+    program_channel(ch, src_addr, dst_addr, count, ctl, cfg_h_periph)?;
 
     // Publish all buffer initialization and register writes before enabling DMA.
     cortex_m::asm::dmb();
@@ -613,14 +859,21 @@ fn transfer_blocking(ch: u8, src_addr: u32, dst_addr: u32, count: u32, ctl: u32)
     Ok(())
 }
 
-async fn transfer_async(ch: u8, src_addr: u32, dst_addr: u32, count: u32, ctl: u32) -> Result<(), Error> {
+async fn transfer_async(
+    ch: u8,
+    src_addr: u32,
+    dst_addr: u32,
+    count: u32,
+    ctl: u32,
+    cfg_h_periph: u32,
+) -> Result<(), Error> {
     let d = pac::DMAC;
     let bit = ch_bit(ch);
     let we = ch_we(ch);
     let irq = &CHANNEL_IRQS[usize::from(ch)];
 
     irq.clear();
-    program_channel(ch, src_addr, dst_addr, count, ctl)?;
+    program_channel(ch, src_addr, dst_addr, count, ctl, cfg_h_periph)?;
 
     // If this future is dropped before the ISR finishes, mask the channel's IRQ
     // and spin until hardware completion so borrowed buffers stay valid.
@@ -676,14 +929,21 @@ fn wait_for(ch: u8, mut done: impl FnMut() -> bool) {
     crate::sys::reset();
 }
 
-fn validate_copy(src: usize, src_len: usize, dst: usize, dst_len: usize, elem_size: usize) -> Result<(), Error> {
+fn validate_copy(
+    ch: u8,
+    src: usize,
+    src_len: usize,
+    dst: usize,
+    dst_len: usize,
+    elem_size: usize,
+) -> Result<(), Error> {
     if src_len != dst_len {
         return Err(Error::LengthMismatch);
     }
     if src_len == 0 {
         return Ok(());
     }
-    if src_len > MAX_COPY_LEN {
+    if src_len > max_len_for_channel(ch) {
         return Err(Error::TooLong);
     }
     let bytes = src_len.checked_mul(elem_size).ok_or(Error::TooLong)?;
@@ -693,15 +953,28 @@ fn validate_copy(src: usize, src_len: usize, dst: usize, dst_len: usize, elem_si
     Ok(())
 }
 
-fn validate_fill(src: usize, dst: usize, dst_len: usize, elem_size: usize) -> Result<(), Error> {
+fn validate_fill(ch: u8, src: usize, dst: usize, dst_len: usize, elem_size: usize) -> Result<(), Error> {
     if dst_len == 0 {
         return Ok(());
     }
-    if dst_len > MAX_COPY_LEN {
+    if dst_len > max_len_for_channel(ch) {
         return Err(Error::TooLong);
     }
     let bytes = dst_len.checked_mul(elem_size).ok_or(Error::TooLong)?;
     if !in_sram(src, elem_size) || !in_sram(dst, bytes) {
+        return Err(Error::NotInSram);
+    }
+    Ok(())
+}
+
+fn validate_buf(ch: u8, addr: usize, len: usize) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    if len > max_len_for_channel(ch) {
+        return Err(Error::TooLong);
+    }
+    if !in_sram(addr, len) {
         return Err(Error::NotInSram);
     }
     Ok(())
@@ -722,6 +995,12 @@ mod tests {
         assert_eq!(CTL_COPY_U32, 0x0025);
         assert_eq!(CTL_FILL_U8, 0x0401);
         assert_eq!(CTL_FILL_U32, 0x0425);
+        assert_eq!(CTL_M2P_U8, 0x0010_0101);
+        assert_eq!(CTL_P2M_U8, 0x0020_0401);
+        assert_eq!(TxRequest::Spi0.cfg_h_bits(), 0);
+        assert_eq!(RxRequest::Spi0.cfg_h_bits(), 1 << 7);
+        assert_eq!(TxRequest::Uart0.cfg_h_bits(), 12 << 11);
+        assert_eq!(RxRequest::Uart1.cfg_h_bits(), 15 << 7);
     }
 
     #[test]
@@ -731,6 +1010,10 @@ mod tests {
             assert_eq!(ch_we(ch), 1 << (8 + ch));
         }
         assert_eq!(ALL_CHANNELS_WE, ch_we(0) | ch_we(1) | ch_we(2) | ch_we(3));
+        assert_eq!(max_len_for_channel(0), MAX_COPY_LEN);
+        for ch in 1..4 {
+            assert_eq!(max_len_for_channel(ch), MAX_COPY_LEN_CH1_3);
+        }
     }
 
     #[test]
@@ -764,17 +1047,47 @@ mod tests {
 
     #[test]
     fn copy_lengths() {
-        assert_eq!(validate_copy(0, 0, 1, 0, 1), Ok(()));
+        assert_eq!(validate_copy(0, 0, 0, 1, 0, 1), Ok(()));
         assert_eq!(
-            validate_copy(SRAM_START, 1, SRAM_START + 4, 0, 1),
+            validate_copy(0, SRAM_START, 1, SRAM_START + 4, 0, 1),
             Err(Error::LengthMismatch)
         );
         assert_eq!(
-            validate_copy(SRAM_START, MAX_COPY_LEN, SRAM_END - MAX_COPY_LEN, MAX_COPY_LEN, 1),
+            validate_copy(0, SRAM_START, MAX_COPY_LEN, SRAM_END - MAX_COPY_LEN, MAX_COPY_LEN, 1),
             Ok(())
         );
         assert_eq!(
-            validate_copy(SRAM_START, MAX_COPY_LEN + 1, SRAM_START + 0x1000, MAX_COPY_LEN + 1, 1),
+            validate_copy(
+                0,
+                SRAM_START,
+                MAX_COPY_LEN + 1,
+                SRAM_START + 0x1000,
+                MAX_COPY_LEN + 1,
+                1
+            ),
+            Err(Error::TooLong)
+        );
+        // Channels 1-3 enforce the 5-bit BLOCK_TS hardware limit (31 items).
+        assert_eq!(
+            validate_copy(
+                1,
+                SRAM_START,
+                MAX_COPY_LEN_CH1_3,
+                SRAM_START + 64,
+                MAX_COPY_LEN_CH1_3,
+                1
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_copy(
+                1,
+                SRAM_START,
+                MAX_COPY_LEN_CH1_3 + 1,
+                SRAM_START + 64,
+                MAX_COPY_LEN_CH1_3 + 1,
+                1
+            ),
             Err(Error::TooLong)
         );
     }
@@ -782,30 +1095,45 @@ mod tests {
     #[test]
     fn word_copy_and_fill_validate_byte_spans() {
         assert_eq!(
-            validate_copy(SRAM_START, MAX_COPY_LEN, SRAM_START + 0x4000, MAX_COPY_LEN, 4),
+            validate_copy(0, SRAM_START, MAX_COPY_LEN, SRAM_START + 0x4000, MAX_COPY_LEN, 4),
             Ok(())
         );
-        assert_eq!(validate_copy(SRAM_START, 2, SRAM_END - 4, 2, 4), Err(Error::NotInSram));
-        assert_eq!(validate_fill(0, 0, 0, 1), Ok(()));
-        assert_eq!(validate_fill(SRAM_START, SRAM_START + 4, 16, 4), Ok(()));
-        assert_eq!(validate_fill(0x1100_0000, SRAM_START + 4, 16, 4), Err(Error::NotInSram));
         assert_eq!(
-            validate_fill(SRAM_START, SRAM_START + 4, MAX_COPY_LEN + 1, 4),
+            validate_copy(0, SRAM_START, 2, SRAM_END - 4, 2, 4),
+            Err(Error::NotInSram)
+        );
+        assert_eq!(validate_fill(0, 0, 0, 0, 1), Ok(()));
+        assert_eq!(validate_fill(0, SRAM_START, SRAM_START + 4, 16, 4), Ok(()));
+        assert_eq!(
+            validate_fill(0, 0x1100_0000, SRAM_START + 4, 16, 4),
+            Err(Error::NotInSram)
+        );
+        assert_eq!(
+            validate_fill(0, SRAM_START, SRAM_START + 4, MAX_COPY_LEN + 1, 4),
             Err(Error::TooLong)
         );
+        assert_eq!(validate_buf(0, SRAM_START, MAX_COPY_LEN), Ok(()));
+        assert_eq!(validate_buf(2, SRAM_START, MAX_COPY_LEN_CH1_3 + 1), Err(Error::TooLong));
+        assert_eq!(validate_buf(0, 0x1100_0000, 16), Err(Error::NotInSram));
     }
 
     #[test]
     fn complete_ranges_must_be_inside_main_sram() {
-        assert_eq!(validate_copy(SRAM_START, 1, SRAM_END - 1, 1, 1), Ok(()));
-        assert_eq!(validate_copy(SRAM_START + 1, 3, SRAM_END - 3, 3, 1), Ok(()));
+        assert_eq!(validate_copy(0, SRAM_START, 1, SRAM_END - 1, 1, 1), Ok(()));
+        assert_eq!(validate_copy(0, SRAM_START + 1, 3, SRAM_END - 3, 3, 1), Ok(()));
         assert_eq!(
-            validate_copy(SRAM_START - 1, 1, SRAM_START, 1, 1),
+            validate_copy(0, SRAM_START - 1, 1, SRAM_START, 1, 1),
             Err(Error::NotInSram)
         );
-        assert_eq!(validate_copy(SRAM_START, 2, SRAM_END - 1, 2, 1), Err(Error::NotInSram));
-        assert_eq!(validate_copy(SRAM_START, 1, SRAM_END, 1, 1), Err(Error::NotInSram));
-        assert_eq!(validate_copy(0x1100_0000, 1, SRAM_START, 1, 1), Err(Error::NotInSram));
-        assert_eq!(validate_copy(SRAM_START, 1, usize::MAX, 1, 1), Err(Error::NotInSram));
+        assert_eq!(
+            validate_copy(0, SRAM_START, 2, SRAM_END - 1, 2, 1),
+            Err(Error::NotInSram)
+        );
+        assert_eq!(validate_copy(0, SRAM_START, 1, SRAM_END, 1, 1), Err(Error::NotInSram));
+        assert_eq!(
+            validate_copy(0, 0x1100_0000, 1, SRAM_START, 1, 1),
+            Err(Error::NotInSram)
+        );
+        assert_eq!(validate_copy(0, SRAM_START, 1, usize::MAX, 1, 1), Err(Error::NotInSram));
     }
 }
