@@ -21,6 +21,7 @@
 pub mod bond;
 pub mod ccm;
 pub mod conn;
+pub mod ext_adv;
 #[cfg(feature = "ble-hci")]
 pub mod hci;
 pub mod ll;
@@ -229,6 +230,8 @@ pub enum PduType {
     ConnectInd = 0x05,
     /// Scannable undirected advertising (`0x06`).
     AdvScanInd = 0x06,
+    /// BLE 5.x Extended Advertising (`0x07`: `ADV_EXT_IND`, `AUX_ADV_IND`, `AUX_SCAN_RSP`, `AUX_CHAIN_IND`).
+    AdvExtInd = 0x07,
     /// Any other 4-bit PDU type.
     Other(u8),
 }
@@ -244,6 +247,7 @@ impl PduType {
             0x04 => Self::ScanRsp,
             0x05 => Self::ConnectInd,
             0x06 => Self::AdvScanInd,
+            0x07 => Self::AdvExtInd,
             other => Self::Other(other),
         }
     }
@@ -258,6 +262,7 @@ impl PduType {
             Self::ScanRsp => 0x04,
             Self::ConnectInd => 0x05,
             Self::AdvScanInd => 0x06,
+            Self::AdvExtInd => 0x07,
             Self::Other(v) => v & 0x0f,
         }
     }
@@ -563,6 +568,12 @@ impl RxPacket {
             .find(|ad| ad.ad_type == 0xFF && ad.data.len() >= 2 && ad.data[..2] == target)
             .map(|ad| &ad.data[2..])
     }
+
+    /// Parses this packet as a BLE 5.x Extended Advertising PDU (`ADV_EXT_IND`
+    /// or `AUX_ADV_IND`) if its PDU type is [`PduType::AdvExtInd`].
+    pub fn parse_ext_adv(&self) -> Option<ext_adv::ParsedExtAdv<'_>> {
+        ext_adv::parse_ext_adv(self.raw())
+    }
 }
 
 /// BLE 1M radio configuration.
@@ -808,6 +819,201 @@ impl<'d> BleRadio<'d, Async> {
         let tx_done_us = fine_time();
         core::mem::forget(_cleanup);
         Ok(Some((tx_done_us, pkt.rssi_dbm)))
+    }
+
+    async fn tx_raw_async(&mut self, phy: BlePhy, rf_ch: u8, whiten_ch: u8, wire: &[u8]) -> Result<(), Error> {
+        bbll_stop();
+        self.configure_ble_base(phy);
+        apply_channel_regs_for(rf_ch);
+        unsafe { set_whiten_seed(u32::from(whiten_ch)) };
+        BLE_IRQ.clear();
+
+        let _cleanup = OnDrop::new(|| {
+            bbll_stop();
+            unsafe {
+                ll_hw_set_irq(0);
+                ll_hw_clr_irq();
+            }
+            BLE_IRQ.clear();
+        });
+
+        unsafe {
+            ll_hw_rst_tfifo();
+            ll_hw_write_tfifo(wire.as_ptr(), wire.len() as u16);
+            ll_hw_set_stx();
+            ll_hw_clr_irq();
+            ll_hw_set_irq(LIRQ_MD);
+            ll_hw_trigger();
+        }
+        let _irq = wait_bb_irq().await;
+        core::mem::forget(_cleanup);
+        Ok(())
+    }
+
+    /// Transmits a complete BLE 5.x Extended Advertising event asynchronously:
+    /// sends `ADV_EXT_IND` on primary channels 37, 38, and 39 at `primary_phy`
+    /// (`Le1M` or `LeCodedS8`) pointing via `AuxPtr` to `aux_pdu` transmitted on
+    /// secondary channel `aux_channel` (`0..=36`) at `secondary_phy` (`Le1M`,
+    /// `Le2M`, `LeCodedS2`, or `LeCodedS8`).
+    pub async fn advertise_ext_async(
+        &mut self,
+        primary_phy: BlePhy,
+        secondary_phy: BlePhy,
+        aux_channel: u8,
+        aux_pdu: &ext_adv::ExtAdvPdu,
+        adi: ext_adv::AdvDataInfo,
+        tx_power: Option<i8>,
+    ) -> Result<(), Error> {
+        let sec_ch = aux_channel.min(36);
+        let sample_ext = ext_adv::ExtAdvPdu::new_adv_ext_ind(
+            ext_adv::AdvMode::NonConnNonScan,
+            adi,
+            ext_adv::AuxPtr {
+                channel: sec_ch,
+                ca_50ppm: true,
+                offset_us: 3_000,
+                phy: secondary_phy,
+            },
+            tx_power,
+        );
+        let step_us = ext_adv::primary_airtime_us(primary_phy, sample_ext.as_bytes().len()) + 500;
+        let t_start = fine_time();
+        let aux_delay_us = step_us * 3 + 600;
+
+        for (idx, ch) in AdvChannel::ALL.iter().enumerate() {
+            if idx > 0 {
+                sys::delay_us(200);
+            }
+            let elapsed = fine_delta(fine_time(), t_start);
+            let offset_us = aux_delay_us.saturating_sub(elapsed).max(300);
+            let ext_pdu = ext_adv::ExtAdvPdu::new_adv_ext_ind(
+                ext_adv::AdvMode::NonConnNonScan,
+                adi,
+                ext_adv::AuxPtr {
+                    channel: sec_ch,
+                    ca_50ppm: true,
+                    offset_us,
+                    phy: secondary_phy,
+                },
+                tx_power,
+            );
+            self.tx_raw_async(primary_phy, ch.rf_channel(), ch.ble_index(), ext_pdu.as_bytes())
+                .await?;
+        }
+
+        // Wait until the scheduled `AUX_ADV_IND` start time, then transmit on the secondary PHY/channel.
+        let elapsed = fine_delta(fine_time(), t_start);
+        if elapsed < aux_delay_us {
+            sys::delay_us(aux_delay_us - elapsed);
+        }
+        let res = self
+            .tx_raw_async(
+                secondary_phy,
+                ll::data_channel_rf_index(sec_ch),
+                sec_ch,
+                aux_pdu.as_bytes(),
+            )
+            .await;
+        if self.phy != BlePhy::Le1M {
+            self.configure_ble1m_base();
+        }
+        res
+    }
+
+    /// Passively scans `primary_channel` at `primary_phy` (`Le1M` or `LeCodedS8`)
+    /// for up to `timeout_us` µs and, when an `ADV_EXT_IND` with an `AuxPtr` is
+    /// received, automatically tunes to the secondary channel & PHY to receive
+    /// the full up-to-255-byte `AUX_ADV_IND` packet.
+    pub async fn scan_ext_once_async(
+        &mut self,
+        primary_channel: AdvChannel,
+        primary_phy: BlePhy,
+        timeout_us: u32,
+    ) -> Option<RxPacket> {
+        let win = timeout_us.clamp(100, 65_000);
+        bbll_stop();
+        self.configure_ble_base(primary_phy);
+        self.tune(primary_channel);
+        BLE_IRQ.clear();
+
+        let _cleanup = OnDrop::new(|| {
+            bbll_stop();
+            unsafe {
+                ll_hw_set_irq(0);
+                ll_hw_clr_irq();
+            }
+            BLE_IRQ.clear();
+        });
+
+        unsafe {
+            ll_hw_rst_rfifo();
+            pac::LL.rx_timeout_1st().write_value(win);
+            pac::LL.rx_timeout().write_value(win);
+            ll_hw_set_srx();
+            ll_hw_clr_irq();
+            ll_hw_set_irq(LIRQ_MD);
+            ll_hw_trigger();
+        }
+        let irq = wait_bb_irq().await;
+        let rx_done_us = fine_time();
+        core::mem::forget(_cleanup);
+        if irq & LIRQ_COK == 0 {
+            if self.phy != BlePhy::Le1M {
+                self.configure_ble1m_base();
+            }
+            return None;
+        }
+        let pkt = read_rx_packet()?;
+        let ext = pkt.parse_ext_adv()?;
+        let aux = ext.aux_ptr?;
+
+        // Wait until slightly before `AUX_ADV_IND` start, then open secondary RX window.
+        let primary_air = ext_adv::primary_airtime_us(primary_phy, pkt.len);
+        let wait_us = aux.offset_us.saturating_sub(primary_air + 300);
+        let elapsed = fine_delta(fine_time(), rx_done_us);
+        if elapsed < wait_us {
+            sys::delay_us(wait_us - elapsed);
+        }
+
+        let sec_win = match aux.phy {
+            BlePhy::LeCodedS2 | BlePhy::LeCodedS8 => 6_000,
+            BlePhy::Le1M | BlePhy::Le2M => 2_500,
+        };
+        bbll_stop();
+        self.configure_ble_base(aux.phy);
+        apply_channel_regs_for(ll::data_channel_rf_index(aux.channel));
+        unsafe { set_whiten_seed(u32::from(aux.channel)) };
+        BLE_IRQ.clear();
+
+        let _sec_cleanup = OnDrop::new(|| {
+            bbll_stop();
+            unsafe {
+                ll_hw_set_irq(0);
+                ll_hw_clr_irq();
+            }
+            BLE_IRQ.clear();
+        });
+
+        unsafe {
+            ll_hw_rst_rfifo();
+            pac::LL.rx_timeout_1st().write_value(sec_win);
+            pac::LL.rx_timeout().write_value(sec_win);
+            ll_hw_set_srx();
+            ll_hw_clr_irq();
+            ll_hw_set_irq(LIRQ_MD);
+            ll_hw_trigger();
+        }
+        let sec_irq = wait_bb_irq().await;
+        core::mem::forget(_sec_cleanup);
+        let out = if sec_irq & LIRQ_COK != 0 {
+            read_rx_packet()
+        } else {
+            None
+        };
+        if self.phy != BlePhy::Le1M {
+            self.configure_ble1m_base();
+        }
+        out
     }
 }
 

@@ -16,7 +16,7 @@ are bound at compile time with `bind_interrupts!`.
 | `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
 | `uart`   | `BufferedUart` + `split()` (IRQ RX ring, async TX/RX) & lightweight polling `Uart` (`new` / `new_tx_only`, `fmt::Write`), UART0/UART1 | `BufferedUart` proven live on a smart scale; polling `Uart` untested |
 | `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
-| `ble`    | Blocking & async BLE 1M/2M/Coded (S=2/S=8) PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, initiator (`CONNECT_IND`), Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control + PHY/encryption handshake), AES-CCM (`ble::ccm` backed by hardware `Aes`), dual-sector power-loss-safe flash bond store (`ble::bond`), hardware `RTLP`/`TRLP` Peripheral & Central connection engines (`ble::conn`), and dual-role `bt-hci` `Transport` (`ble::hci`, end-to-end verified with `trouble-host` 0.8 GATT Server + Central GATT Client + LESC pairing/bonding) | Compile & unit-tested; needs devboard validation |
+| `ble`    | Blocking & async BLE 1M/2M/Coded (S=2/S=8) PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), BLE 5.x Extended Advertising (`ble::ext_adv`: `ADV_EXT_IND` + `AUX_ADV_IND` up to 255 B across 1M/2M/Coded + `scan_ext_once_async`), passive scan + AD parser, initiator (`CONNECT_IND`), Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control + PHY/encryption handshake), AES-CCM (`ble::ccm` backed by hardware `Aes`), dual-sector power-loss-safe flash bond store (`ble::bond`), hardware `RTLP`/`TRLP` Peripheral & Central connection engines (`ble::conn`), and dual-role `bt-hci` `Transport` (`ble::hci`, end-to-end verified with `trouble-host` 0.8 GATT Server + Central GATT Client + LESC pairing/bonding) | Compile & unit-tested; needs devboard validation |
 | `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits, `jedec_id()` & 64-bit `unique_id()` | Read/write/erase proven live on a smart scale; ID commands untested |
 | `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
 | `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
@@ -133,8 +133,7 @@ one-hot encoded MAC at `0x900` (all optional).
 
 ## Not yet covered
 
-- BLE 5.x Extended Advertising (`ADV_EXT_IND`).
-- SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
+- SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling; SRAM-retaining wakeup via the mask ROM's `0x1FFF0000` jump table awaits live devboard validation).
 
 ## License
 
