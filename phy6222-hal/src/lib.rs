@@ -50,6 +50,7 @@ pub mod sys;
 mod time_driver;
 pub mod timer;
 pub mod uart;
+pub mod voice;
 pub mod wdt;
 
 pub use cortex_m_rt_macros::entry;

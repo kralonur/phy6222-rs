@@ -23,10 +23,11 @@ are bound at compile time with `bind_interrupts!`.
 | `wdt`    | `Watchdog`: 2–256 s, reset mode | Proven live on a smart scale |
 | `rtc`    | Read-only 24-bit RTC counter and wrap-safe elapsed ticks | Proven live on a smart scale |
 | time     | `embassy-time` driver (feature `time-driver`, default): RTC clock, TIMER5 alarm | Proven live on a smart scale |
-| `i2c`    | Blocking and async master, 100/400 kHz, repeated START, `embedded-hal(-async)` | Compile & unit-tested; needs devboard validation |
-| `spi`    | Blocking and async master, modes 0–3, `embedded-hal(-async)` `SpiBus`, DMA TX (`blocking_write_dma` / `write_dma_async`) | Compile & unit-tested; needs devboard validation |
+| `i2c`    | Blocking and async master (`100/400 kHz`, repeated START, `embedded-hal(-async)`) & 7-bit `I2cSlave` (`listen_async` / `respond_to_read_async`) | Compile & unit-tested; needs devboard validation |
+| `spi`    | Blocking and async master (`SpiBus`, modes 0–3, DMA TX/RX & dual-channel full-duplex DMA) & `SpiSlave` | Compile & unit-tested; needs devboard validation |
 | `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` | Compile-checked; needs devboard validation |
 | `adc`    | `Adc`: async/blocking one-shot, 6 single-ended inputs + VDD + 3 differential pairs (`DiffChannel`), calibrated mV | Compile & unit-tested; needs devboard validation |
+| `voice`  | `Voice`: DMIC (digital mic) & AMIC (PGA analog mic) audio capture (8–64 kHz, PCM/A-law/µ-law/CVSD, ping-pong IRQ streaming) | Compile & unit-tested; needs devboard validation |
 | `dma`    | Blocking & `DMAC` IRQ-driven async SRAM M2M & peripheral M2P/P2M across all 4 channels (`split()`, ch0 up to 2,047 items, ch1–3 up to 31 items, cancellation-safe) | Compile & unit-tested; needs devboard validation |
 | `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | Compile & unit-tested; needs devboard validation |
 | `qdec`   | Hardware quadrature decoder (X/Y/Z axes, 1×/2×/4×, optional index), polled & async | Compile & unit-tested; needs devboard validation |
@@ -134,7 +135,6 @@ one-hot encoded MAC at `0x900` (all optional).
 
 - BLE 5.x Extended Advertising (`ADV_EXT_IND`).
 - SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
-- Voice/DMIC, I²C/SPI slave.
 
 ## License
 
