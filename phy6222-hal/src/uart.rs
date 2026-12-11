@@ -1,4 +1,5 @@
-//! UART with interrupt-driven, ring-buffered receive and FIFO transmit.
+//! UART drivers: [`BufferedUart`] (interrupt-driven, ring-buffered RX + async I/O)
+//! and [`Uart`] (lightweight polling driver requiring no IRQ binding or RX ring).
 //!
 //! Both blocking and async embedded I/O are supported. Async transmit waits
 //! for FIFO space using the UART interrupt. Async flush also uses Embassy time
@@ -769,6 +770,182 @@ impl embedded_io_async::Write for BufferedUart<'_> {
     /// `flush` does not interrupt transmission of already queued bytes.
     async fn flush(&mut self) -> Result<(), Error> {
         async_flush_inner(self.regs, self.state, self.frame_time_us).await
+    }
+}
+
+fn configure_uart_regs(r: pac::uart::Uart, config: Config) {
+    assert!(config.baudrate != 0, "UART baud rate must be nonzero");
+    let pclk = unsafe { rom::clk_get_pclk() };
+    let div = ((pclk >> 4) + (config.baudrate >> 1)) / config.baudrate;
+    assert!((1..=0xFFFF).contains(&div), "UART baud rate out of range");
+
+    r.lcr().write_value(Default::default());
+    r.mcr().write_value(0);
+    r.lcr().write(|w| w.set_dlab(true));
+    r.dlh().write_value((div >> 8) & 0xFF);
+    r.dll().write_value(div & 0xFF);
+    r.lcr().write(|w| {
+        w.set_dls(DataBits::BITS8);
+        w.set_pen(config.parity != Parity::None);
+        w.set_eps(config.parity == Parity::Even);
+    });
+    r.fcr().write(|w| {
+        w.set_fifoe(true);
+        w.set_rfifor(true);
+        w.set_xfifor(true);
+        w.set_tet(0);
+        w.set_rt(RxTrigger::HALF);
+    });
+}
+
+/// Lightweight polling UART driver requiring no interrupt binding or static RX
+/// ring buffer.
+///
+/// Implements [`embedded_io::Read`], [`embedded_io::ReadReady`],
+/// [`embedded_io::Write`], and [`core::fmt::Write`]. Ideal for minimal-SRAM
+/// firmware, early bring-up logging, or TX-only debug consoles.
+pub struct Uart<'d> {
+    regs: pac::uart::Uart,
+    tx_pin: Peri<'d, AnyPin>,
+    rx_pin: Option<Peri<'d, AnyPin>>,
+    pending_err: Cell<u8>,
+}
+
+impl<'d> Uart<'d> {
+    /// Initializes a blocking full-duplex UART on `tx` and `rx` (weak pull-ups).
+    pub fn new<T: Instance>(
+        _uart: Peri<'d, T>,
+        tx: Peri<'d, impl Pin>,
+        rx: Peri<'d, impl Pin>,
+        config: Config,
+    ) -> Self {
+        Self::init_inner::<T>(tx.into(), Some(rx.into()), config)
+    }
+
+    /// Initializes a blocking TX-only UART on `tx` (no RX pin consumed).
+    pub fn new_tx_only<T: Instance>(_uart: Peri<'d, T>, tx: Peri<'d, impl Pin>, config: Config) -> Self {
+        Self::init_inner::<T>(tx.into(), None, config)
+    }
+
+    fn init_inner<T: Instance>(tx: Peri<'d, AnyPin>, rx: Option<Peri<'d, AnyPin>>, config: Config) -> Self {
+        T::Interrupt::disable();
+        critical_section::with(|_| T::enable_and_reset());
+        let r = T::regs();
+        r.ier().write_value(Default::default());
+
+        tx.set_pull(Pull::Up);
+        tx.set_function(T::TX);
+        if let Some(ref rx_pin) = rx {
+            rx_pin.set_pull(Pull::Up);
+            rx_pin.set_function(T::RX);
+        }
+
+        configure_uart_regs(r, config);
+        Self {
+            regs: r,
+            tx_pin: tx,
+            rx_pin: rx,
+            pending_err: Cell::new(0),
+        }
+    }
+
+    /// Non-blocking single-byte read from the hardware RX FIFO.
+    ///
+    /// Returns `Ok(None)` when the FIFO is empty.
+    pub fn try_read(&mut self) -> Result<Option<u8>, Error> {
+        if let Some(err) = Error::take_pending(&self.pending_err) {
+            return Err(err);
+        }
+        let lsr = self.regs.lsr().read();
+        let errs = rx_line_errors(lsr);
+        if errs != 0 {
+            if lsr.dr() && errs & Error::BAD_BYTE != 0 {
+                let _ = self.regs.rbr().read();
+            }
+            self.pending_err.set(self.pending_err.get() | errs);
+            if let Some(err) = Error::take_pending(&self.pending_err) {
+                return Err(err);
+            }
+        }
+        if lsr.dr() {
+            Ok(Some(self.regs.rbr().read() as u8))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Writes all bytes in `buf` by polling the TX FIFO.
+    pub fn blocking_write(&mut self, buf: &[u8]) {
+        for &b in buf {
+            while !self.regs.usr().read().tfnf() {}
+            self.regs.thr().write_value(u32::from(b));
+        }
+    }
+
+    /// Waits until the TX FIFO and shift register are both empty.
+    pub fn blocking_flush(&mut self) {
+        while !self.regs.lsr().read().temt() {}
+    }
+}
+
+impl Drop for Uart<'_> {
+    fn drop(&mut self) {
+        self.regs.ier().write_value(Default::default());
+        self.tx_pin.set_as_gpio();
+        if let Some(ref rx_pin) = self.rx_pin {
+            rx_pin.set_as_gpio();
+        }
+    }
+}
+
+impl embedded_io::ErrorType for Uart<'_> {
+    type Error = Error;
+}
+
+impl embedded_io::ReadReady for Uart<'_> {
+    fn read_ready(&mut self) -> Result<bool, Error> {
+        Ok(self.pending_err.get() != 0 || self.regs.lsr().read().dr())
+    }
+}
+
+impl embedded_io::Read for Uart<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut n = 0;
+        loop {
+            match self.try_read()? {
+                Some(b) => {
+                    buf[n] = b;
+                    n += 1;
+                    if n == buf.len() {
+                        return Ok(n);
+                    }
+                }
+                None if n > 0 => return Ok(n),
+                None => core::hint::spin_loop(),
+            }
+        }
+    }
+}
+
+impl embedded_io::Write for Uart<'_> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Error> {
+        self.blocking_write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> Result<(), Error> {
+        self.blocking_flush();
+        Ok(())
+    }
+}
+
+impl core::fmt::Write for Uart<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.blocking_write(s.as_bytes());
+        Ok(())
     }
 }
 
