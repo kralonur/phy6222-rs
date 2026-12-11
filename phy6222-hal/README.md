@@ -27,7 +27,7 @@ are bound at compile time with `bind_interrupts!`.
 | `spi`    | Blocking and async master, modes 0–3, `embedded-hal(-async)` `SpiBus` | Compile & unit-tested; needs devboard validation |
 | `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` | Compile-checked; needs devboard validation |
 | `adc`    | `Adc`: async/blocking one-shot, six inputs, calibrated mV, VDD | Compile & unit-tested; needs devboard validation |
-| `dma`    | Blocking channel 0 SRAM byte/word copy & pattern fill (up to 2,047 bytes or 8,188 B as `u32`) | Compile & unit-tested; needs devboard validation |
+| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM byte/word copy & pattern fill across all 4 hardware channels (`split()`, cancellation-safe, up to 2,047 bytes or 8,188 B as `u32`) | Compile & unit-tested; needs devboard validation |
 | `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | Compile & unit-tested; needs devboard validation |
 | `qdec`   | Hardware quadrature decoder (X/Y/Z axes, 1×/2×/4×, optional index), polled & async | Compile & unit-tested; needs devboard validation |
 | `kscan`  | Hardware key matrix scanner (up to 11×12, compile-time row/col pins, ghost filter), polled & async | Compile & unit-tested; needs devboard validation |
@@ -90,7 +90,7 @@ Examples:
 - [ble_beacon](examples/ble_beacon.rs): pure-Rust BLE 1M BTHome v2 advertising beacon on channels 37/38/39
 - [sleep_wakeup](examples/sleep_wakeup.rs): battery-powered async BLE 1M sensor with ADC VDD, retained counter, flash deep sleep, and RTC/GPIO wake
 - [peripherals](examples/peripherals.rs): interrupt-driven I²C, SPI, ADC, TIM6 async delay, GPIO, PWM, watchdog, and RNG
-- [self_test](examples/self_test.rs): AES known-answer vector, SRAM DMA copy/fill (byte & u32), and TIM6 alongside Embassy time
+- [self_test](examples/self_test.rs): all-in-one zero-jumper hardware bring-up harness reporting `[PASS]`/`[FAIL]` over UART0 (clocks, AON retained regs, RTC/TIM6, AES-128 KAT, RNG, 4-channel concurrent async DMA, ADC VDD, PWM, SPI NOR Flash + `BondStore`, and async BLE 1M beacon)
 - [input_hid](examples/input_hid.rs): async KSCAN key matrix + QDEC rotary encoder + scannable BLE 1M advertising (`SCAN_REQ`/`SCAN_RSP`)
 - [ble_peripheral](examples/ble_peripheral.rs): connectable BLE peripheral (`ADV_IND` + `PeripheralConn` hardware `RTLP` loop; with `--features ble-hci,xip`, `bt-hci` `ExternalController` running from XIP flash)
 - [ble_gatt](examples/ble_gatt.rs): full `trouble-host` 0.8 BLE 5.0 GATT Server (Battery Service with ADC VDD notifications + custom LED control service + LESC pairing/bonding persisted via `ble::bond::BondStore` + hardware AES-CCM), executing from XIP flash (`--features ble-hci,xip`)
@@ -134,7 +134,7 @@ one-hot encoded MAC at `0x900` (all optional).
 
 - BLE 5.x Extended Advertising (`ADV_EXT_IND`).
 - SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
-- Peripheral/async DMA, voice/DMIC, I²C/SPI slave.
+- Peripheral-triggered (M2P/P2M) DMA, voice/DMIC, I²C/SPI slave.
 
 ## License
 
