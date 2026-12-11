@@ -180,12 +180,13 @@ async fn main(_spawner: Spawner) {
     check!("RNG RC-jitter entropy", rng_ok);
 
     // 5. 4-channel concurrent async DMA (copy, copy_u32, fill, fill_u32)
+    // Note: ch0 supports up to 2047 items; ch1..=ch3 support up to 31 items.
     let dma = Dma::new_async(p.DMAC, Irqs);
     let mut chs = dma.split();
     let mut dst_b = [0u8; 16];
     let src_w = [0x1122_3344u32, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
     let mut dst_w = [0u32; 4];
-    let mut fill_b = [0u8; 32];
+    let mut fill_b = [0u8; 24];
     let mut fill_w = [0u32; 8];
     let (r0, r1, r2, r3) = join4(
         chs.ch0.copy_async(&ct, &mut dst_b),
@@ -200,7 +201,7 @@ async fn main(_spawner: Spawner) {
         && r3.is_ok()
         && dst_b == expected
         && dst_w == src_w
-        && fill_b == [0x5A; 32]
+        && fill_b == [0x5A; 24]
         && fill_w == [0xCAFE_BABE; 8];
     check!("DMAC 4-channel concurrent async copy/fill", dma_ok);
 
@@ -220,8 +221,35 @@ async fn main(_spawner: Spawner) {
     drop(pwm0);
     check!("PWM_CH0 frequency & duty cycle", pwm_ok);
 
-    // 8. SPI NOR Flash + BondStore roundtrip (also validates XIP cache flush!)
-    let flash = Flash::new(p.FLASH);
+    // 8. SPI NOR Flash ID + BondStore roundtrip (also validates XIP cache flush!)
+    let mut flash = Flash::new(p.FLASH);
+    let jedec = flash.jedec_id();
+    let uid = flash.unique_id();
+    if let Ok(id) = jedec {
+        uprintln!(
+            uart,
+            "[INFO] Flash JEDEC ID = {:02X} {:02X} {:02X}",
+            id[0],
+            id[1],
+            id[2]
+        );
+    }
+    if let Ok(u) = uid {
+        uprintln!(
+            uart,
+            "[INFO] Flash RUID = {:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            u[0],
+            u[1],
+            u[2],
+            u[3],
+            u[4],
+            u[5],
+            u[6],
+            u[7]
+        );
+    }
+    let id_ok = jedec.is_ok_and(|id| id != [0, 0, 0] && id != [0xFF, 0xFF, 0xFF]) && uid.is_ok();
+    check!("SPI NOR Flash JEDEC ID & 64-bit RUID", id_ok);
     let bond_ok = match BondStore::open(flash, TEST_BOND_SECTOR_A, TEST_BOND_SECTOR_B) {
         Ok(mut store) => {
             let rec = BondRecord::new_lesc(1, [1, 2, 3, 4, 5, 0xC6], [0x42; 16], None, 1);

@@ -30,6 +30,8 @@ const CMD_RDSR: u8 = 0x05;
 const CMD_WREN: u8 = 0x06;
 const CMD_WRSR: u8 = 0x01;
 const CMD_SE: u8 = 0x20;
+const CMD_RDID: u8 = 0x9F;
+const CMD_RUID: u8 = 0x4B;
 const WIP: u8 = 1;
 const WEL: u8 = 2;
 const PROTECTION: u8 = 0x7C;
@@ -226,6 +228,56 @@ impl NorFlashError for Error {
     }
 }
 
+fn decode_jedec_id(word0: u32) -> [u8; 3] {
+    let b = word0.to_le_bytes();
+    [b[0], b[1], b[2]]
+}
+
+fn decode_unique_id(word0: u32, word1: u32) -> [u8; 8] {
+    let lo = word0.to_le_bytes();
+    let hi = word1.to_le_bytes();
+    [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+}
+
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
+fn read_jedec_id_raw() -> Result<[u8; 3], Error> {
+    critical_section::with(|_| {
+        cache_bypassed(false, || {
+            wait_idle()?;
+            pac::SPIF.fcmd().write(|w| {
+                w.set_opcode(CMD_RDID);
+                w.set_rden(true);
+                w.set_rdlen(2); // 3 bytes (rdlen = N - 1)
+                w.set_execute(true);
+            });
+            wait_idle()?;
+            Ok(decode_jedec_id(pac::SPIF.fcmd_rddata(0).read()))
+        })
+    })
+}
+
+#[cfg_attr(all(target_arch = "arm", feature = "xip"), unsafe(link_section = ".ramfunc"))]
+fn read_unique_id_raw() -> Result<[u8; 8], Error> {
+    critical_section::with(|_| {
+        cache_bypassed(false, || {
+            wait_idle()?;
+            pac::SPIF.fcmd_addr().write_value(0);
+            pac::SPIF.fcmd().write(|w| {
+                w.set_opcode(CMD_RUID);
+                w.set_addren(true);
+                w.set_addrlen(3); // 4 dummy bytes after 0x4B
+                w.set_rden(true);
+                w.set_rdlen(7); // 8 bytes (rdlen = N - 1)
+                w.set_execute(true);
+            });
+            wait_idle()?;
+            let w0 = pac::SPIF.fcmd_rddata(0).read();
+            let w1 = pac::SPIF.fcmd_rddata(1).read();
+            Ok(decode_unique_id(w0, w1))
+        })
+    })
+}
+
 /// The flash driver. Offsets are from the start of flash; any byte can be
 /// written (bits 1 -> 0 only), erase is per 4 KB sector.
 pub struct Flash<'d> {
@@ -236,6 +288,18 @@ impl<'d> Flash<'d> {
     /// Takes the flash. Block protection is cleared on first erase/write.
     pub fn new(_flash: Peri<'d, peripherals::FLASH>) -> Self {
         Self { _p: PhantomData }
+    }
+
+    /// Reads the 3-byte JEDEC ID (`[manufacturer, memory_type, capacity]`)
+    /// using SPI NOR command `0x9F`.
+    pub fn jedec_id(&mut self) -> Result<[u8; 3], Error> {
+        read_jedec_id_raw()
+    }
+
+    /// Reads the 64-bit factory Unique ID (`RUID`, SPI NOR command `0x4B` with
+    /// 4 dummy bytes).
+    pub fn unique_id(&mut self) -> Result<[u8; 8], Error> {
+        read_unique_id_raw()
     }
 }
 
@@ -292,5 +356,14 @@ mod tests {
         assert_eq!(check_write(&flash, u32::MAX, 1), Err(NorFlashErrorKind::OutOfBounds));
         assert_eq!(check_erase(&flash, SIZE - 1, SIZE), Err(NorFlashErrorKind::NotAligned));
         assert_eq!(check_erase(&flash, SIZE - SECTOR, SIZE), Ok(()));
+    }
+
+    #[test]
+    fn jedec_and_unique_id_decoding_preserves_byte_order() {
+        assert_eq!(decode_jedec_id(0x0013_6085), [0x85, 0x60, 0x13]);
+        assert_eq!(
+            decode_unique_id(0x4433_2211, 0x8877_6655),
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+        );
     }
 }

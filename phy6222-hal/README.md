@@ -14,20 +14,20 @@ are bound at compile time with `bind_interrupts!`.
 | `sys`    | clocks (`16/32/48/64 MHz`, RC/XTAL 32 kHz), reset, delays, factory MAC/cal | 16 MHz + RC32k proven on a smart scale; 32/48/64 MHz & XTAL32k untested |
 | `power`  | `system_off`, `sleep_rtc_reset`, flash deep sleep, reset cause, retained regs | Compile & unit-tested; needs devboard validation |
 | `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
-| `uart`   | `BufferedUart` + `split()` (UART0/UART1): static RX ring, IRQ RX/TX, `embedded-io(-async)` | Proven live on a smart scale |
+| `uart`   | `BufferedUart` + `split()` (IRQ RX ring, async TX/RX) & lightweight polling `Uart` (`new` / `new_tx_only`, `fmt::Write`), UART0/UART1 | `BufferedUart` proven live on a smart scale; polling `Uart` untested |
 | `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
 | `ble`    | Blocking & async BLE 1M/2M/Coded (S=2/S=8) PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), passive scan + AD parser, initiator (`CONNECT_IND`), Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control + PHY/encryption handshake), AES-CCM (`ble::ccm` backed by hardware `Aes`), dual-sector power-loss-safe flash bond store (`ble::bond`), hardware `RTLP`/`TRLP` Peripheral & Central connection engines (`ble::conn`), and dual-role `bt-hci` `Transport` (`ble::hci`, end-to-end verified with `trouble-host` 0.8 GATT Server + Central GATT Client + LESC pairing/bonding) | Compile & unit-tested; needs devboard validation |
-| `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits | Proven live on a smart scale (NV counters & resumable OTA) |
+| `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits, `jedec_id()` & 64-bit `unique_id()` | Read/write/erase proven live on a smart scale; ID commands untested |
 | `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
 | `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
 | `wdt`    | `Watchdog`: 2–256 s, reset mode | Proven live on a smart scale |
 | `rtc`    | Read-only 24-bit RTC counter and wrap-safe elapsed ticks | Proven live on a smart scale |
 | time     | `embassy-time` driver (feature `time-driver`, default): RTC clock, TIMER5 alarm | Proven live on a smart scale |
 | `i2c`    | Blocking and async master, 100/400 kHz, repeated START, `embedded-hal(-async)` | Compile & unit-tested; needs devboard validation |
-| `spi`    | Blocking and async master, modes 0–3, `embedded-hal(-async)` `SpiBus` | Compile & unit-tested; needs devboard validation |
+| `spi`    | Blocking and async master, modes 0–3, `embedded-hal(-async)` `SpiBus`, DMA TX (`blocking_write_dma` / `write_dma_async`) | Compile & unit-tested; needs devboard validation |
 | `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` | Compile-checked; needs devboard validation |
-| `adc`    | `Adc`: async/blocking one-shot, six inputs, calibrated mV, VDD | Compile & unit-tested; needs devboard validation |
-| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM byte/word copy & pattern fill across all 4 hardware channels (`split()`, cancellation-safe, up to 2,047 bytes or 8,188 B as `u32`) | Compile & unit-tested; needs devboard validation |
+| `adc`    | `Adc`: async/blocking one-shot, 6 single-ended inputs + VDD + 3 differential pairs (`DiffChannel`), calibrated mV | Compile & unit-tested; needs devboard validation |
+| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM M2M & peripheral M2P/P2M across all 4 channels (`split()`, ch0 up to 2,047 items, ch1–3 up to 31 items, cancellation-safe) | Compile & unit-tested; needs devboard validation |
 | `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | Compile & unit-tested; needs devboard validation |
 | `qdec`   | Hardware quadrature decoder (X/Y/Z axes, 1×/2×/4×, optional index), polled & async | Compile & unit-tested; needs devboard validation |
 | `kscan`  | Hardware key matrix scanner (up to 11×12, compile-time row/col pins, ghost filter), polled & async | Compile & unit-tested; needs devboard validation |
@@ -134,7 +134,7 @@ one-hot encoded MAC at `0x900` (all optional).
 
 - BLE 5.x Extended Advertising (`ADV_EXT_IND`).
 - SRAM-retaining OSAL sleep (use `power::sleep_rtc_reset` or `power::system_off` with `power::retained_write` for ultra-low-power duty cycling).
-- Peripheral-triggered (M2P/P2M) DMA, voice/DMIC, I²C/SPI slave.
+- Voice/DMIC, I²C/SPI slave.
 
 ## License
 
