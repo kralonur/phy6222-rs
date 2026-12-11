@@ -1,4 +1,5 @@
-//! 12-bit SAR ADC, single-ended, one-shot.
+//! 12-bit SAR ADC: single-ended (6 pins + internal VDD) and differential
+//! (3 pairs: `P23`/`P11`, `P14`/`P24`, `P20`/`P15`), one-shot.
 //!
 //! Analog inputs: P11, P23, P24, P14, P15, P20. A conversion fills 32 samples
 //! in hardware; the first two are discarded and the rest averaged. Readings
@@ -6,7 +7,8 @@
 //! the vendor's per-pin attenuator gains (QFN32 package; TSOP16 differs by
 //! under 1 %).
 //!
-//! The sequence follows THB2's battery measurement (`battery.c`).
+//! The sequence follows THB2's battery measurement (`battery.c`) and the
+//! vendor SDK `adc.c`.
 
 use crate::gpio::{AnyPin, Pin, Pull, SealedPin};
 use crate::interrupt::typelevel::{Binding, Interrupt};
@@ -115,6 +117,78 @@ impl<'d> Channel<'d> {
     }
 }
 
+/// A differential ADC input pair (`V+ - V-`).
+///
+/// The PHY6222 supports three calibrated differential pin pairs:
+/// - [`DiffChannel::new_ch1`]: `P23(+)` and `P11(-)`
+/// - [`DiffChannel::new_ch2`]: `P14(+)` and `P24(-)`
+/// - [`DiffChannel::new_ch3`]: `P20(+)` and `P15(-)`
+pub struct DiffChannel<'d> {
+    pos: Peri<'d, AnyPin>,
+    neg: Peri<'d, AnyPin>,
+    /// Vendor positive channel number (`3`, `5`, or `7`).
+    ch: u8,
+    /// `ANA_CTL[7:5]` differential mux select (`2`, `3`, or `4`).
+    chn_sel: u8,
+    /// `PMCTL2_1` AIO bit for the positive pin.
+    aio_pos: u8,
+    /// `PMCTL2_1` AIO bit for the negative pin.
+    aio_neg: u8,
+    /// Attenuator gain λ for full-range mode.
+    lambda: u32,
+    range: Range,
+}
+
+impl<'d> DiffChannel<'d> {
+    /// Differential channel 1: `P23(+)` minus `P11(-)`.
+    pub fn new_ch1(pos: Peri<'d, peripherals::P23>, neg: Peri<'d, peripherals::P11>, range: Range) -> Self {
+        let (ch, aio_pos, lambda) = <peripherals::P23 as SealedAdcPin>::CH;
+        let (_, aio_neg, _) = <peripherals::P11 as SealedAdcPin>::CH;
+        Self {
+            pos: pos.into(),
+            neg: neg.into(),
+            ch,
+            chn_sel: 2,
+            aio_pos,
+            aio_neg,
+            lambda,
+            range,
+        }
+    }
+
+    /// Differential channel 2: `P14(+)` minus `P24(-)`.
+    pub fn new_ch2(pos: Peri<'d, peripherals::P14>, neg: Peri<'d, peripherals::P24>, range: Range) -> Self {
+        let (ch, aio_pos, lambda) = <peripherals::P14 as SealedAdcPin>::CH;
+        let (_, aio_neg, _) = <peripherals::P24 as SealedAdcPin>::CH;
+        Self {
+            pos: pos.into(),
+            neg: neg.into(),
+            ch,
+            chn_sel: 3,
+            aio_pos,
+            aio_neg,
+            lambda,
+            range,
+        }
+    }
+
+    /// Differential channel 3: `P20(+)` minus `P15(-)`.
+    pub fn new_ch3(pos: Peri<'d, peripherals::P20>, neg: Peri<'d, peripherals::P15>, range: Range) -> Self {
+        let (ch, aio_pos, lambda) = <peripherals::P20 as SealedAdcPin>::CH;
+        let (_, aio_neg, _) = <peripherals::P15 as SealedAdcPin>::CH;
+        Self {
+            pos: pos.into(),
+            neg: neg.into(),
+            ch,
+            chn_sel: 4,
+            aio_pos,
+            aio_neg,
+            lambda,
+            range,
+        }
+    }
+}
+
 /// The ADC did not complete within the blocking poll budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -187,26 +261,88 @@ impl<'d> Adc<'d> {
         Ok(self.to_mv(ch, conversion.sum()))
     }
 
+    /// Converts a differential pair and returns the sum of 30 raw 12-bit samples
+    /// (mid-scale `2048 * 30` corresponds to `0 mV`).
+    pub async fn read_diff_raw_sum(&mut self, ch: &mut DiffChannel<'_>) -> u32 {
+        let conversion = start_diff(ch);
+        unsafe { interrupt::typelevel::ADCC::enable() };
+        poll_fn(|cx| {
+            WAKER.register(cx.waker());
+            if pac::ADCC.intr_mask().read() == 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        conversion.sum()
+    }
+
+    /// Converts a differential pair and returns the average 12-bit sample.
+    pub async fn read_diff_raw(&mut self, ch: &mut DiffChannel<'_>) -> u16 {
+        (self.read_diff_raw_sum(ch).await / SAMPLES as u32) as u16
+    }
+
+    /// Converts a differential pair and returns the signed voltage `V+ - V-` in
+    /// millivolts (`-800..=+800 mV` in [`Range::Low`], ~`-3600..=+3600 mV` in
+    /// [`Range::Full`]).
+    pub async fn read_diff_mv(&mut self, ch: &mut DiffChannel<'_>) -> i16 {
+        let sum = self.read_diff_raw_sum(ch).await;
+        diff_sum_to_mv(self.cal, ch.range, ch.lambda, sum)
+    }
+
+    /// Blocking [`read_diff_mv`](Self::read_diff_mv). Polls hardware directly.
+    pub fn blocking_read_diff_mv(&mut self, ch: &mut DiffChannel<'_>) -> Result<i16, Timeout> {
+        let conversion = start_diff(ch);
+        wait_for_samples(ch.ch, || pac::ADCC.intr_status().read())?;
+        Ok(diff_sum_to_mv(self.cal, ch.range, ch.lambda, conversion.sum()))
+    }
+
     /// Vendor `hal_adc_value_cal`, single-ended, in integer math.
     fn to_mv(&self, ch: &Channel<'_>, sum: u32) -> u16 {
-        let n = SAMPLES as i64;
-        // Normalised value x = num / den in 0..1.
-        let (num, den) = match self.cal {
-            Some((neg, pos)) => {
-                // x = (avg ∓ (pos - neg) / 2) / (pos + neg)
-                let d = (i64::from(pos) - i64::from(neg)) * n;
-                let num = 2 * i64::from(sum) + if ch.ch & 1 == 1 { -d } else { d };
-                (num, 2 * n * (i64::from(pos) + i64::from(neg)))
-            }
-            None => (i64::from(sum), n * 4096),
-        };
-        let mv = match ch.range {
-            Range::Low => num * 800 / den,
-            // x · λ · 0.8 / 1000
-            Range::Full => num * i64::from(ch.lambda) * 4 / (den * 5000),
-        };
-        mv.clamp(0, i64::from(u16::MAX)) as u16
+        single_sum_to_mv(self.cal, ch.ch, ch.range, ch.lambda, sum)
     }
+}
+
+/// Vendor `hal_adc_value_cal` (single-ended) in integer math.
+fn single_sum_to_mv(cal: Option<(u16, u16)>, ch: u8, range: Range, lambda: u32, sum: u32) -> u16 {
+    let n = SAMPLES as i64;
+    // Normalised value x = num / den in 0..1.
+    let (num, den) = match cal {
+        Some((neg, pos)) => {
+            // x = (avg ∓ (pos - neg) / 2) / (pos + neg)
+            let d = (i64::from(pos) - i64::from(neg)) * n;
+            let num = 2 * i64::from(sum) + if ch & 1 == 1 { -d } else { d };
+            (num, 2 * n * (i64::from(pos) + i64::from(neg)))
+        }
+        None => (i64::from(sum), n * 4096),
+    };
+    let mv = match range {
+        Range::Low => num * 800 / den,
+        // x · λ · 0.8 / 1000
+        Range::Full => num * i64::from(lambda) * 4 / (den * 5000),
+    };
+    mv.clamp(0, i64::from(u16::MAX)) as u16
+}
+
+/// Vendor `hal_adc_value_cal` (differential) in signed integer math.
+fn diff_sum_to_mv(cal: Option<(u16, u16)>, range: Range, lambda: u32, sum: u32) -> i16 {
+    let n = SAMPLES as i64;
+    // Normalised signed value x = num / den in -1..+1.
+    let (num, den) = match cal {
+        Some((neg, pos)) => {
+            // x = (avg - 2048 - (pos - neg) / 2) * 2 / (pos + neg)
+            let d = (i64::from(pos) - i64::from(neg)) * n;
+            let num = 2 * (i64::from(sum) - 2048 * n) - d;
+            (num, n * (i64::from(pos) + i64::from(neg)))
+        }
+        None => (i64::from(sum) - 2048 * n, 2048 * n),
+    };
+    let mv = match range {
+        Range::Low => num * 800 / den,
+        Range::Full => num * i64::from(lambda) * 4 / (den * 5000),
+    };
+    mv.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
 }
 
 /// Powers the ADC up on `ch` and starts a conversion with its interrupt.
@@ -304,6 +440,91 @@ impl Drop for Channel<'_> {
     }
 }
 
+/// Powers the ADC up in differential mode on `ch` and starts a conversion.
+fn start_diff<'a, 'd>(ch: &'a DiffChannel<'d>) -> DiffConversion<'a, 'd> {
+    interrupt::typelevel::ADCC::disable();
+    critical_section::with(|_| {
+        let aon = pac::AON;
+        aon.pmctl2_1().write_value(0);
+        aon.ana_ctl().modify(|v| *v &= !0b1001);
+        pac::PCR.sw_clk().modify(|w| w.set_adcc(false));
+        pac::PCR.sw_reset0().modify(|w| w.set_adcc(false));
+        pac::PCR.sw_reset0().modify(|w| w.set_adcc(true));
+        pac::PCR.sw_clk().modify(|w| w.set_adcc(true));
+
+        aon.clksel().modify(|v| *v |= 1 << 6);
+        aon.clkhf_ctl0().modify(|v| *v |= 1 << 18);
+        aon.clkhf_ctl1()
+            .modify(|v| *v = (*v | (1 << 7) | (1 << 13)) & !(1 << 21));
+        // Differential mode uses manual mode (bit 4 set) + bit 0 enabled.
+        aon.adc_ctl(4).modify(|v| *v |= (1 << 4) | 1);
+        let shift = match ch.range {
+            Range::Full => 8,
+            Range::Low => 0,
+        };
+        aon.pmctl2_1()
+            .write_value((1 << (ch.aio_pos + shift)) | (1 << (ch.aio_neg + shift)));
+        for i in 0..4 {
+            aon.adc_ctl(i).modify(|v| *v &= !((1 << 20) | (1 << 4)));
+        }
+        // Select differential pair in ANA_CTL[7:5], clear single-ended bits [8],[11] & mic bias [23].
+        aon.ana_ctl()
+            .modify(|v| *v = (*v & !((0b111 << 5) | (1 << 8) | (1 << 11) | (1 << 23))) | (u32::from(ch.chn_sel) << 5));
+
+        for pin in [&ch.pos, &ch.neg] {
+            pin.set_pull(Pull::None);
+            pac::GPIO.swporta_ddr().modify(|v| *v &= !pin.bit());
+            pin.set_analog(true);
+        }
+
+        let ctl = usize::from(ch.ch / 2);
+        aon.adc_ctl(ctl).modify(|v| *v |= 1 << 4);
+        aon.ana_ctl().modify(|v| *v |= 0b1001);
+        pac::ADCC.intr_clear().write_value(0x1FF);
+        interrupt::typelevel::ADCC::unpend();
+        pac::ADCC.intr_mask().write_value(1 << (ch.ch ^ 1));
+    });
+    DiffConversion(ch)
+}
+
+struct DiffConversion<'a, 'd>(&'a DiffChannel<'d>);
+
+impl DiffConversion<'_, '_> {
+    fn sum(self) -> u32 {
+        let base = usize::from(self.0.ch ^ 1) * 32;
+        (2..32).map(|i| pac::ADCC.sample(base + i).read() & 0xFFF).sum()
+    }
+}
+
+impl Drop for DiffConversion<'_, '_> {
+    fn drop(&mut self) {
+        interrupt::typelevel::ADCC::disable();
+        critical_section::with(|_| {
+            let aon = pac::AON;
+            pac::ADCC.intr_mask().write_value(0);
+            pac::ADCC.intr_clear().write_value(0x1FF);
+            interrupt::typelevel::ADCC::unpend();
+            aon.pmctl2_1().write_value(0);
+            aon.ana_ctl().modify(|v| *v &= !0b1001);
+            if sys::system_clock() != sys::SYS_CLK_DBL_32M {
+                aon.clkhf_ctl1().modify(|v| *v &= !(1 << 13));
+            }
+            self.0.pos.set_analog(false);
+            self.0.neg.set_analog(false);
+            pac::PCR.sw_reset0().modify(|w| w.set_adcc(false));
+            pac::PCR.sw_reset0().modify(|w| w.set_adcc(true));
+            pac::PCR.sw_clk().modify(|w| w.set_adcc(false));
+        });
+    }
+}
+
+impl Drop for DiffChannel<'_> {
+    fn drop(&mut self) {
+        self.pos.set_analog(false);
+        self.neg.set_analog(false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +541,26 @@ mod tests {
     #[test]
     fn stuck_adc_times_out() {
         assert_eq!(wait_for_samples(2, || 0), Err(Timeout));
+    }
+
+    #[test]
+    fn differential_voltage_math_handles_positive_zero_and_negative_inputs() {
+        // Uncalibrated, Range::Low (±800 mV)
+        assert_eq!(diff_sum_to_mv(None, Range::Low, 4_308_639, 2048 * SAMPLES as u32), 0);
+        assert_eq!(diff_sum_to_mv(None, Range::Low, 4_308_639, 3072 * SAMPLES as u32), 400);
+        assert_eq!(diff_sum_to_mv(None, Range::Low, 4_308_639, 1024 * SAMPLES as u32), -400);
+
+        // Calibrated symmetric (neg=2048, pos=2048) matches uncalibrated
+        assert_eq!(
+            diff_sum_to_mv(Some((2048, 2048)), Range::Low, 4_308_639, 3072 * SAMPLES as u32),
+            400
+        );
+        // Full range scales by lambda * 0.8 / 1000 (~3446 mV full-scale on P23)
+        let full_half = diff_sum_to_mv(None, Range::Full, 4_308_639, 3072 * SAMPLES as u32);
+        assert!((1720..=1726).contains(&full_half));
+        assert_eq!(
+            diff_sum_to_mv(None, Range::Full, 4_308_639, 1024 * SAMPLES as u32),
+            -full_half
+        );
     }
 }
