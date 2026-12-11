@@ -138,8 +138,8 @@ gpio::impl_pins! {
 uart::impl_instance!(UART0, UART0, set_uart0, UART0_TX, UART0_RX);
 i2c::impl_instance!(I2C0, set_i2c0, I2C0_SCL, I2C0_SDA);
 i2c::impl_instance!(I2C1, set_i2c1, I2C1_SCL, I2C1_SDA);
-spi::impl_instance!(SPI0, set_spi0, 0, SPI0_SCK, SPI0_TX, SPI0_RX);
-spi::impl_instance!(SPI1, set_spi1, 1, SPI1_SCK, SPI1_TX, SPI1_RX);
+spi::impl_instance!(SPI0, set_spi0, 0, SPI0_SCK, SPI0_TX, SPI0_RX, SPI0_SSN);
+spi::impl_instance!(SPI1, set_spi1, 1, SPI1_SCK, SPI1_TX, SPI1_RX, SPI1_SSN);
 pwm::impl_channel!(PWM_CH0, 0);
 pwm::impl_channel!(PWM_CH1, 1);
 pwm::impl_channel!(PWM_CH2, 2);

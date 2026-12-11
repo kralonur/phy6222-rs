@@ -17,8 +17,9 @@ use crate::pac;
 use crate::pac::iomux::vals::Fmux;
 use crate::{Peri, PeripheralType, interrupt, rom, sys};
 use core::cell::Cell;
-use core::future::poll_fn;
+use core::future::{Future, poll_fn};
 use core::marker::PhantomData;
+use core::pin::pin;
 use core::task::{Poll, Waker};
 use embassy_time::{Duration, Timer, with_timeout};
 use embedded_hal::spi::ErrorKind;
@@ -96,6 +97,7 @@ pub(crate) trait SealedInstance {
     const SCK: Fmux;
     const MOSI: Fmux;
     const MISO: Fmux;
+    const SSN: Fmux;
 }
 
 /// SPI instance.
@@ -106,7 +108,7 @@ pub trait Instance: SealedInstance + PeripheralType + 'static + Send {
 }
 
 macro_rules! impl_instance {
-    ($type:ident, $field:ident, $index:expr, $sck:ident, $mosi:ident, $miso:ident) => {
+    ($type:ident, $field:ident, $index:expr, $sck:ident, $mosi:ident, $miso:ident, $ssn:ident) => {
         impl $crate::spi::SealedInstance for $crate::peripherals::$type {
             fn regs() -> $crate::pac::spi::Spi {
                 $crate::pac::$type
@@ -127,6 +129,7 @@ macro_rules! impl_instance {
             const SCK: $crate::pac::iomux::vals::Fmux = $crate::pac::iomux::vals::Fmux::$sck;
             const MOSI: $crate::pac::iomux::vals::Fmux = $crate::pac::iomux::vals::Fmux::$mosi;
             const MISO: $crate::pac::iomux::vals::Fmux = $crate::pac::iomux::vals::Fmux::$miso;
+            const SSN: $crate::pac::iomux::vals::Fmux = $crate::pac::iomux::vals::Fmux::$ssn;
         }
         impl $crate::spi::Instance for $crate::peripherals::$type {
             type Interrupt = $crate::interrupt::typelevel::$type;
@@ -335,6 +338,159 @@ impl<'d, M> Spi<'d, M> {
         } else {
             dma::TxRequest::Spi1
         }
+    }
+
+    fn rx_dma_request(&self) -> dma::RxRequest {
+        if self.index == 0 {
+            dma::RxRequest::Spi0
+        } else {
+            dma::RxRequest::Spi1
+        }
+    }
+
+    /// Reads `rx` (which must reside in main SRAM) over SPI using a blocking
+    /// DMA channel in RX-only mode (`Tmod::RX`). Automatically chunks buffers
+    /// larger than `dma_ch.max_len()`.
+    pub fn blocking_read_dma<DM>(&mut self, dma_ch: &mut DmaChannel<'_, DM>, rx: &mut [u8]) -> Result<(), Error> {
+        if rx.is_empty() {
+            return Ok(());
+        }
+        let r = self.regs;
+        let saved_cr0 = r.cr0().read();
+        let baud = r.baudr().read();
+        let mut rx_cr0 = saved_cr0;
+        rx_cr0.set_tmod(pac::spi::vals::Tmod::RX);
+
+        let mut op = Operation::new(self);
+        let req = self.rx_dma_request();
+        let max = dma_ch.max_len();
+        for chunk in rx.chunks_mut(max) {
+            configure(r, rx_cr0, baud);
+            r.ssienr().write_value(0);
+            r.cr1().write_value((chunk.len() - 1) as u32);
+            r.dmardlr().write_value(0);
+            r.dmacr().write_value(0x01); // RDMAE
+            r.ssienr().write_value(1);
+            // Writing one dummy byte triggers `chunk.len()` SCK frames in Tmod::RX.
+            r.dr().write_value(0);
+            unsafe { dma_ch.read_peripheral(req, chunk) }.map_err(Error::Dma)?;
+            let start = sys::fine_time();
+            while !is_idle(r)? {
+                if sys::fine_delta(sys::fine_time(), start) >= self.timeout_us {
+                    return Err(Error::Timeout);
+                }
+            }
+        }
+        r.dmacr().write_value(0);
+        configure(r, saved_cr0, baud);
+        op.complete = true;
+        Ok(())
+    }
+
+    /// Reads `rx` (which must reside in main SRAM) over SPI using an async DMA
+    /// channel (`DMAC` interrupt-driven, RX-only mode `Tmod::RX`). Automatically
+    /// chunks buffers larger than `dma_ch.max_len()`.
+    pub async fn read_dma_async(
+        &mut self,
+        dma_ch: &mut DmaChannel<'_, dma::Async>,
+        rx: &mut [u8],
+    ) -> Result<(), Error> {
+        if rx.is_empty() {
+            return Ok(());
+        }
+        let r = self.regs;
+        let saved_cr0 = r.cr0().read();
+        let baud = r.baudr().read();
+        let mut rx_cr0 = saved_cr0;
+        rx_cr0.set_tmod(pac::spi::vals::Tmod::RX);
+
+        let mut op = Operation::new(self);
+        let req = self.rx_dma_request();
+        let max = dma_ch.max_len();
+        let timeout = Duration::from_micros(u64::from(self.timeout_us));
+        for chunk in rx.chunks_mut(max) {
+            configure(r, rx_cr0, baud);
+            r.ssienr().write_value(0);
+            r.cr1().write_value((chunk.len() - 1) as u32);
+            r.dmardlr().write_value(0);
+            r.dmacr().write_value(0x01); // RDMAE
+            r.ssienr().write_value(1);
+            r.dr().write_value(0);
+            unsafe { dma_ch.read_peripheral_async(req, chunk).await }.map_err(Error::Dma)?;
+            if !is_idle(r)? {
+                with_timeout(timeout, async {
+                    loop {
+                        Timer::after_ticks(1).await;
+                        if is_idle(r)? {
+                            return Ok(());
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| Error::Timeout)??;
+            }
+        }
+        r.dmacr().write_value(0);
+        configure(r, saved_cr0, baud);
+        op.complete = true;
+        Ok(())
+    }
+
+    /// Full-duplex simultaneous SPI DMA transfer using two independent async
+    /// DMA channels (`tx_dma` and `rx_dma`).
+    ///
+    /// Both `rx` and `tx` must have equal lengths and reside in main SRAM.
+    /// Automatically chunks transfers to `tx_dma.max_len().min(rx_dma.max_len())`.
+    pub async fn transfer_dma_async(
+        &mut self,
+        tx_dma: &mut DmaChannel<'_, dma::Async>,
+        rx_dma: &mut DmaChannel<'_, dma::Async>,
+        rx: &mut [u8],
+        tx: &[u8],
+    ) -> Result<(), Error> {
+        if rx.len() != tx.len() {
+            return Err(Error::Dma(dma::Error::LengthMismatch));
+        }
+        if tx.is_empty() {
+            return Ok(());
+        }
+        let r = self.regs;
+        let saved_cr0 = r.cr0().read();
+        let baud = r.baudr().read();
+        let mut op = Operation::new(self);
+        configure(r, saved_cr0, baud);
+        r.dmatdlr().write_value(0);
+        r.dmardlr().write_value(0);
+        r.dmacr().write_value(0x03); // TDMAE | RDMAE
+
+        let tx_req = self.tx_dma_request();
+        let rx_req = self.rx_dma_request();
+        let max = tx_dma.max_len().min(rx_dma.max_len());
+        for (rx_chunk, tx_chunk) in rx.chunks_mut(max).zip(tx.chunks(max)) {
+            let (rx_res, tx_res) = join2(unsafe { rx_dma.read_peripheral_async(rx_req, rx_chunk) }, unsafe {
+                tx_dma.write_peripheral_async(tx_req, tx_chunk)
+            })
+            .await;
+            rx_res.map_err(Error::Dma)?;
+            tx_res.map_err(Error::Dma)?;
+        }
+
+        let timeout = Duration::from_micros(u64::from(self.timeout_us));
+        if !is_idle(r)? {
+            with_timeout(timeout, async {
+                loop {
+                    Timer::after_ticks(1).await;
+                    if is_idle(r)? {
+                        return Ok(());
+                    }
+                }
+            })
+            .await
+            .map_err(|_| Error::Timeout)??;
+        }
+        r.dmacr().write_value(0);
+        op.complete = true;
+        Ok(())
     }
 
     /// Streams `tx` (which must reside in main SRAM) over SPI using a blocking
@@ -689,6 +845,227 @@ impl embedded_hal_async::spi::SpiBus<u8> for Spi<'_, Async> {
     }
     async fn flush(&mut self) -> Result<(), Error> {
         self.transfer(&mut [], &[]).await
+    }
+}
+
+async fn join2<A, B>(fa: impl Future<Output = A>, fb: impl Future<Output = B>) -> (A, B) {
+    let mut fa = pin!(fa);
+    let mut fb = pin!(fb);
+    let mut out_a = None;
+    let mut out_b = None;
+    poll_fn(|cx| {
+        if out_a.is_none()
+            && let Poll::Ready(a) = fa.as_mut().poll(cx)
+        {
+            out_a = Some(a);
+        }
+        if out_b.is_none()
+            && let Poll::Ready(b) = fb.as_mut().poll(cx)
+        {
+            out_b = Some(b);
+        }
+        if out_a.is_some() && out_b.is_some() {
+            Poll::Ready((out_a.take().unwrap(), out_b.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// SPI slave configuration.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug)]
+pub struct SlaveConfig {
+    /// Clock polarity and phase (must match the bus master).
+    pub mode: Mode,
+    /// Enable driving the MISO output line (`SLV_OE = 0` when `true`,
+    /// tristated when `false`). Defaults to `true`.
+    pub output_enable: bool,
+}
+
+impl Default for SlaveConfig {
+    fn default() -> Self {
+        Self {
+            mode: MODE_0,
+            output_enable: true,
+        }
+    }
+}
+
+/// 8-bit SPI slave (DesignWare APB SSI), blocking or interrupt-driven.
+///
+/// Per PHY6222 pin-mux conventions, `miso` (slave transmit) is routed to
+/// `FMUX_SPIx_TX`, `mosi` (slave receive) to `FMUX_SPIx_RX`, `sck` to
+/// `FMUX_SPIx_SCK`, and active-low `cs` to `FMUX_SPIx_SSN`.
+pub struct SpiSlave<'d, M = Blocking> {
+    regs: pac::spi::Spi,
+    pins: [Peri<'d, AnyPin>; 4],
+    reset: fn(),
+    disable_clock: fn(),
+    irq: Option<Irq>,
+    _mode: PhantomData<M>,
+}
+
+impl<'d> SpiSlave<'d, Blocking> {
+    /// Initializes a blocking SPI slave on `sck`, `mosi`, `miso`, and active-low `cs`.
+    pub fn new<T: Instance>(
+        p: Peri<'d, T>,
+        sck: Peri<'d, impl Pin>,
+        mosi: Peri<'d, impl Pin>,
+        miso: Peri<'d, impl Pin>,
+        cs: Peri<'d, impl Pin>,
+        config: SlaveConfig,
+    ) -> Self {
+        Self::new_inner(p, sck.into(), mosi.into(), miso.into(), cs.into(), config, None)
+    }
+}
+
+impl<'d> SpiSlave<'d, Async> {
+    /// Initializes an interrupt-driven async SPI slave on `sck`, `mosi`, `miso`,
+    /// and active-low `cs`.
+    pub fn new_async<T: Instance>(
+        p: Peri<'d, T>,
+        _irq: impl Binding<T::Interrupt, InterruptHandler<T>> + 'd,
+        sck: Peri<'d, impl Pin>,
+        mosi: Peri<'d, impl Pin>,
+        miso: Peri<'d, impl Pin>,
+        cs: Peri<'d, impl Pin>,
+        config: SlaveConfig,
+    ) -> Self {
+        Self::new_inner(
+            p,
+            sck.into(),
+            mosi.into(),
+            miso.into(),
+            cs.into(),
+            config,
+            Some(Irq::new::<T>()),
+        )
+    }
+
+    /// Asynchronously exchanges `tx` and `rx` bytes while clocked by an
+    /// external SPI master.
+    pub async fn transfer_async(&mut self, rx: &mut [u8], tx: &[u8]) -> Result<(), Error> {
+        let r = self.regs;
+        let irq = self.irq.unwrap();
+        let mut transfer = Transfer::new(Buffers::Separate { rx, tx });
+        while !transfer.done() {
+            transfer.advance(r, true)?;
+            if !transfer.done() {
+                let mask = FAULTS
+                    | if transfer.sent != transfer.got {
+                        RX_THRESHOLD
+                    } else {
+                        TX_EMPTY
+                    };
+                wait_interrupt(r, irq, mask).await;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'d, M> SpiSlave<'d, M> {
+    fn new_inner<T: Instance>(
+        _p: Peri<'d, T>,
+        sck: Peri<'d, AnyPin>,
+        mosi: Peri<'d, AnyPin>,
+        miso: Peri<'d, AnyPin>,
+        cs: Peri<'d, AnyPin>,
+        config: SlaveConfig,
+        irq: Option<Irq>,
+    ) -> Self {
+        if let Some(irq) = irq {
+            irq.line.disable();
+        }
+        critical_section::with(|_| {
+            T::enable_and_reset();
+            // Clear master-select bit for this SPI instance (slave mode).
+            pac::COM.peri_master_select().modify(|v| *v &= !(1 << T::INDEX));
+        });
+        let r = T::regs();
+        let mut cr0 = pac::spi::regs::Cr0::default();
+        cr0.set_dfs(7);
+        cr0.set_scpol(config.mode.polarity == Polarity::IdleHigh);
+        cr0.set_scph(config.mode.phase == Phase::CaptureOnSecondTransition);
+        cr0.set_tmod(pac::spi::vals::Tmod::TX_RX);
+        cr0.set_slv_oe(!config.output_enable);
+
+        r.ssienr().write_value(0);
+        r.imr().write_value(0);
+        r.dmacr().write_value(0);
+        let _ = r.icr().read();
+        r.cr0().write_value(cr0);
+        r.rxftlr().write_value(0);
+        r.txftlr().write_value(0);
+        r.ssienr().write_value(1);
+
+        // Slave pin mapping: TX = MISO (out), RX = MOSI (in), SCK & SSN (in).
+        sck.set_pull(Pull::None);
+        sck.set_function(T::SCK);
+        mosi.set_pull(Pull::None);
+        mosi.set_function(T::MISO);
+        miso.set_function(T::MOSI);
+        cs.set_pull(Pull::Up);
+        cs.set_function(T::SSN);
+
+        if let Some(irq) = irq {
+            irq.line.set_priority(interrupt::Priority::P2);
+            irq.line.unpend();
+            unsafe { irq.line.enable() };
+        }
+        Self {
+            regs: r,
+            pins: [sck, mosi, miso, cs],
+            reset: T::enable_and_reset,
+            disable_clock: T::disable_clock,
+            irq,
+            _mode: PhantomData,
+        }
+    }
+
+    /// Blocking full-duplex slave exchange while clocked by an external master.
+    pub fn blocking_transfer(&mut self, rx: &mut [u8], tx: &[u8]) -> Result<(), Error> {
+        let mut transfer = Transfer::new(Buffers::Separate { rx, tx });
+        while !transfer.done() {
+            transfer.advance(self.regs, true)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes the slave FIFOs by resetting and re-enabling the peripheral.
+    pub fn reset_fifos(&mut self) {
+        let r = self.regs;
+        critical_section::with(|_| {
+            r.imr().write_value(0);
+            r.ssienr().write_value(0);
+            let cr0 = r.cr0().read();
+            (self.reset)();
+            r.cr0().write_value(cr0);
+            r.rxftlr().write_value(0);
+            r.txftlr().write_value(0);
+            r.ssienr().write_value(1);
+        });
+    }
+}
+
+impl<M> Drop for SpiSlave<'_, M> {
+    fn drop(&mut self) {
+        let waker = critical_section::with(|cs| {
+            self.regs.imr().write_value(0);
+            self.regs.ssienr().write_value(0);
+            (self.disable_clock)();
+            self.irq.and_then(|irq| {
+                irq.line.disable();
+                irq.line.unpend();
+                irq.waker.borrow(cs).take()
+            })
+        });
+        drop(waker);
+        for p in &self.pins {
+            p.set_as_gpio();
+        }
     }
 }
 
