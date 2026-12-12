@@ -852,26 +852,30 @@ impl<'d> Uart<'d> {
     /// Non-blocking single-byte read from the hardware RX FIFO.
     ///
     /// Returns `Ok(None)` when the FIFO is empty.
-    pub fn try_read(&mut self) -> Result<Option<u8>, Error> {
+    pub fn try_read(&self) -> Result<Option<u8>, Error> {
         if let Some(err) = Error::take_pending(&self.pending_err) {
             return Err(err);
         }
-        let lsr = self.regs.lsr().read();
-        let errs = rx_line_errors(lsr);
-        if errs != 0 {
-            if lsr.dr() && errs & Error::BAD_BYTE != 0 {
-                let _ = self.regs.rbr().read();
-            }
-            self.pending_err.set(self.pending_err.get() | errs);
-            if let Some(err) = Error::take_pending(&self.pending_err) {
-                return Err(err);
-            }
+        let lsr = self.sample_status();
+        if let Some(err) = Error::take_pending(&self.pending_err) {
+            return Err(err);
         }
         if lsr.dr() {
             Ok(Some(self.regs.rbr().read() as u8))
         } else {
             Ok(None)
         }
+    }
+
+    // All LSR reads acknowledge errors, even when only checking TX idle.
+    fn sample_status(&self) -> Lsr {
+        let lsr = self.regs.lsr().read();
+        let errors = rx_line_errors(lsr);
+        self.pending_err.set(self.pending_err.get() | errors);
+        if lsr.dr() && errors & Error::BAD_BYTE != 0 {
+            let _ = self.regs.rbr().read();
+        }
+        lsr
     }
 
     /// Writes all bytes in `buf` by polling the TX FIFO.
@@ -884,7 +888,7 @@ impl<'d> Uart<'d> {
 
     /// Waits until the TX FIFO and shift register are both empty.
     pub fn blocking_flush(&mut self) {
-        while !self.regs.lsr().read().temt() {}
+        while !self.sample_status().temt() {}
     }
 }
 
@@ -904,30 +908,41 @@ impl embedded_io::ErrorType for Uart<'_> {
 
 impl embedded_io::ReadReady for Uart<'_> {
     fn read_ready(&mut self) -> Result<bool, Error> {
-        Ok(self.pending_err.get() != 0 || self.regs.lsr().read().dr())
+        if self.pending_err.get() != 0 {
+            return Ok(true);
+        }
+        Ok(self.sample_status().dr() || self.pending_err.get() != 0)
     }
 }
 
 impl embedded_io::Read for Uart<'_> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let mut n = 0;
-        loop {
-            match self.try_read()? {
-                Some(b) => {
-                    buf[n] = b;
-                    n += 1;
-                    if n == buf.len() {
-                        return Ok(n);
-                    }
-                }
-                None if n > 0 => return Ok(n),
-                None => core::hint::spin_loop(),
+        read_polling(buf, &self.pending_err, || self.try_read())
+    }
+}
+
+fn read_polling(
+    buf: &mut [u8],
+    pending: &Cell<u8>,
+    mut next: impl FnMut() -> Result<Option<u8>, Error>,
+) -> Result<usize, Error> {
+    let mut n = 0;
+    while n < buf.len() {
+        match next() {
+            Ok(Some(b)) => {
+                buf[n] = b;
+                n += 1;
             }
+            Err(err) if n == 0 => return Err(err),
+            Err(err) => {
+                pending.set(pending.get() | err.bit());
+                break;
+            }
+            Ok(None) if n > 0 => break,
+            Ok(None) => core::hint::spin_loop(),
         }
     }
+    Ok(n)
 }
 
 impl embedded_io::Write for Uart<'_> {
@@ -952,6 +967,17 @@ impl core::fmt::Write for Uart<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_polling_read_defers_error_without_losing_bytes() {
+        let mut input = [Ok(Some(7)), Err(Error::Framing)].into_iter();
+        let pending = Cell::new(0);
+        let mut buf = [0; 2];
+        assert_eq!(read_polling(&mut buf, &pending, || input.next().unwrap()), Ok(1));
+        assert_eq!(buf, [7, 0]);
+        assert_eq!(Error::take_pending(&pending), Some(Error::Framing));
+        assert_eq!(Error::take_pending(&pending), None);
+    }
 
     #[test]
     fn line_status_reports_head_errors_and_overrun() {

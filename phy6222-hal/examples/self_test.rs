@@ -10,7 +10,7 @@
 //! 5. 4-channel concurrent async DMA (`ch0`..`ch3` via `join4`)
 //! 6. ADC internal VDD measurement
 //! 7. PWM channel setup & duty cycle
-//! 8. SPI NOR Flash + `ble::bond::BondStore` (with XIP cache flush under `--features xip`)
+//! 8. SPI NOR flash IDs (read-only; preserves bonds)
 //! 9. Async BLE 1M advertising burst across channels 37/38/39 (`PHY6222-TEST`)
 //!
 //! After printing the summary, `P0` blinks fast (200 ms) if every check passed
@@ -35,7 +35,6 @@ use embedded_hal::pwm::SetDutyCycle;
 use embedded_io_async::Write as _;
 use phy6222_hal::adc::{self, Adc};
 use phy6222_hal::aes::Aes;
-use phy6222_hal::ble::bond::{BondRecord, BondStore};
 use phy6222_hal::ble::{self, AdvPdu, BleRadio};
 use phy6222_hal::dma::{self, Dma};
 use phy6222_hal::flash::Flash;
@@ -58,10 +57,6 @@ bind_interrupts!(struct Irqs {
 });
 
 static UART_RX: ConstStaticCell<[u8; 64]> = ConstStaticCell::new([0; 64]);
-
-/// Top two 4 KB sectors of the 512 KB SPI NOR flash used for the BondStore test.
-const TEST_BOND_SECTOR_A: u32 = 0x07_E000;
-const TEST_BOND_SECTOR_B: u32 = 0x07_F000;
 
 struct LineBuf {
     buf: [u8; 160],
@@ -188,12 +183,16 @@ async fn main(_spawner: Spawner) {
     let mut dst_w = [0u32; 4];
     let mut fill_b = [0u8; 24];
     let mut fill_w = [0u32; 8];
-    let (r0, r1, r2, r3) = join4(
-        chs.ch0.copy_async(&ct, &mut dst_b),
-        chs.ch1.copy_u32_async(&src_w, &mut dst_w),
-        chs.ch2.fill_async(0x5A, &mut fill_b),
-        chs.ch3.fill_u32_async(0xCAFE_BABE, &mut fill_w),
-    )
+    // SAFETY: join4 owns all four transfers until completion or drop.
+    // This entry task never leaks a pending join or reuses live DMA buffers.
+    let (r0, r1, r2, r3) = unsafe {
+        join4(
+            chs.ch0.copy_async(&ct, &mut dst_b),
+            chs.ch1.copy_u32_async(&src_w, &mut dst_w),
+            chs.ch2.fill_async(0x5A, &mut fill_b),
+            chs.ch3.fill_u32_async(0xCAFE_BABE, &mut fill_w),
+        )
+    }
     .await;
     let dma_ok = r0.is_ok()
         && r1.is_ok()
@@ -221,7 +220,7 @@ async fn main(_spawner: Spawner) {
     drop(pwm0);
     check!("PWM_CH0 frequency & duty cycle", pwm_ok);
 
-    // 8. SPI NOR Flash ID + BondStore roundtrip (also validates XIP cache flush!)
+    // 8. Read-only SPI NOR identification; never erase pairing data.
     let mut flash = Flash::new(p.FLASH);
     let jedec = flash.jedec_id();
     let uid = flash.unique_id();
@@ -250,20 +249,6 @@ async fn main(_spawner: Spawner) {
     }
     let id_ok = jedec.is_ok_and(|id| id != [0, 0, 0] && id != [0xFF, 0xFF, 0xFF]) && uid.is_ok();
     check!("SPI NOR Flash JEDEC ID & 64-bit RUID", id_ok);
-    let bond_ok = match BondStore::open(flash, TEST_BOND_SECTOR_A, TEST_BOND_SECTOR_B) {
-        Ok(mut store) => {
-            let rec = BondRecord::new_lesc(1, [1, 2, 3, 4, 5, 0xC6], [0x42; 16], None, 1);
-            let ok = store.clear().is_ok() && store.upsert(rec).is_ok() && store.find(1, &rec.addr) == Some(&rec);
-            let flash = store.into_inner();
-            if let Ok(mut store2) = BondStore::open(flash, TEST_BOND_SECTOR_A, TEST_BOND_SECTOR_B) {
-                ok && store2.find(1, &rec.addr) == Some(&rec) && store2.clear().is_ok()
-            } else {
-                false
-            }
-        }
-        Err(_) => false,
-    };
-    check!("SPI NOR Flash + BondStore persistence", bond_ok);
 
     // 9. Async BLE 1M advertising burst (Ch 37/38/39)
     let mut ble_radio = BleRadio::new_async(p.RADIO, Irqs, ble::Config::default());

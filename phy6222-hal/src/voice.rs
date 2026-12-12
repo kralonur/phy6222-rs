@@ -133,6 +133,12 @@ pub enum ReadyHalf {
     Second,
 }
 
+/// Capture advanced past a frame before it could be safely consumed.
+/// Discard the destination contents and retry for the next frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Overrun;
+
 struct VoiceIrqState {
     pending: Mutex<Cell<u8>>,
     waker: Mutex<Cell<Option<Waker>>>,
@@ -157,7 +163,9 @@ impl VoiceIrqState {
     fn notify(&self, bits: u8) {
         let w = critical_section::with(|cs| {
             let p = self.pending.borrow(cs);
-            p.set(p.get() | bits);
+            // Only the most recently completed half is stable. If another
+            // event is pending, the producer has started overwriting it.
+            p.set(if p.get() == 0 { bits } else { 3 });
             self.waker.borrow(cs).take()
         });
         if let Some(w) = w {
@@ -165,33 +173,23 @@ impl VoiceIrqState {
         }
     }
 
-    fn take_half(&self) -> Option<ReadyHalf> {
-        critical_section::with(|cs| {
-            let p = self.pending.borrow(cs);
-            let cur = p.get();
-            if cur & 1 != 0 {
-                p.set(cur & !1);
-                Some(ReadyHalf::First)
-            } else if cur & 2 != 0 {
-                p.set(cur & !2);
-                Some(ReadyHalf::Second)
-            } else {
-                None
-            }
-        })
+    fn take_half(&self) -> Option<Result<ReadyHalf, Overrun>> {
+        critical_section::with(|cs| Self::consume(self.pending.borrow(cs)))
     }
 
-    fn poll_half(&self, cx: &core::task::Context<'_>) -> Poll<ReadyHalf> {
+    fn consume(pending: &Cell<u8>) -> Option<Result<ReadyHalf, Overrun>> {
+        match pending.replace(0) {
+            0 => None,
+            1 => Some(Ok(ReadyHalf::First)),
+            2 => Some(Ok(ReadyHalf::Second)),
+            _ => Some(Err(Overrun)),
+        }
+    }
+
+    fn poll_half(&self, cx: &core::task::Context<'_>) -> Poll<Result<ReadyHalf, Overrun>> {
         critical_section::with(|cs| {
-            let p = self.pending.borrow(cs);
-            let cur = p.get();
-            if cur & 1 != 0 {
-                p.set(cur & !1);
-                return Poll::Ready(ReadyHalf::First);
-            }
-            if cur & 2 != 0 {
-                p.set(cur & !2);
-                return Poll::Ready(ReadyHalf::Second);
+            if let Some(frame) = Self::consume(self.pending.borrow(cs)) {
+                return Poll::Ready(frame);
             }
             let slot = self.waker.borrow(cs);
             slot.set(Some(match slot.take() {
@@ -391,27 +389,23 @@ impl<'d> Voice<'d> {
 
     /// Reads the next 128-word (512-byte) half-buffer frame if one is ready.
     ///
-    /// Returns `Some(half)` when a frame was copied into `dst`, or `None` if no
-    /// half-buffer interrupt has fired yet.
-    pub fn try_read_frame(&mut self, dst: &mut [u32; HALF_WORDS]) -> Option<ReadyHalf> {
-        let half = IRQ_STATE.take_half()?;
-        copy_half(half, dst);
-        Some(half)
+    /// Returns `Ok(None)` if no interrupt has fired. On [`Overrun`], retry.
+    pub fn try_read_frame(&mut self, dst: &mut [u32; HALF_WORDS]) -> Result<Option<ReadyHalf>, Overrun> {
+        IRQ_STATE.take_half().map(|half| copy_half(half?, dst)).transpose()
     }
 
     /// Asynchronously waits for the next half-buffer interrupt and copies its
     /// [`HALF_WORDS`] 32-bit words (512 bytes) into `dst`.
-    pub async fn read_frame_async(&mut self, dst: &mut [u32; HALF_WORDS]) -> ReadyHalf {
+    pub async fn read_frame_async(&mut self, dst: &mut [u32; HALF_WORDS]) -> Result<ReadyHalf, Overrun> {
         if !self.running {
             self.start();
         }
-        let half = poll_fn(|cx| IRQ_STATE.poll_half(cx)).await;
-        copy_half(half, dst);
-        half
+        let half = poll_fn(|cx| IRQ_STATE.poll_half(cx)).await?;
+        copy_half(half, dst)
     }
 }
 
-fn copy_half(half: ReadyHalf, dst: &mut [u32; HALF_WORDS]) {
+fn copy_half(half: ReadyHalf, dst: &mut [u32; HALF_WORDS]) -> Result<ReadyHalf, Overrun> {
     let base = match half {
         ReadyHalf::First => VOICE_HALF0_BASE,
         ReadyHalf::Second => VOICE_HALF1_BASE,
@@ -419,6 +413,16 @@ fn copy_half(half: ReadyHalf, dst: &mut [u32; HALF_WORDS]) {
     for (i, slot) in dst.iter_mut().enumerate() {
         *slot = unsafe { read_volatile((base + i * 4) as *const u32) };
     }
+    // An interrupt during the copy may have made this frame inconsistent.
+    critical_section::with(|cs| {
+        if IRQ_STATE.pending.borrow(cs).get() != 0
+            || pac::ADCC.intr_status().read() & (VOICE_HALF_BIT | VOICE_FULL_BIT) != 0
+        {
+            Err(Overrun)
+        } else {
+            Ok(half)
+        }
+    })
 }
 
 impl Drop for Voice<'_> {
@@ -482,13 +486,17 @@ mod tests {
         let st = VoiceIrqState::new();
         assert_eq!(st.poll_half(&cx), Poll::Pending);
         st.notify(1);
-        assert_eq!(st.poll_half(&cx), Poll::Ready(ReadyHalf::First));
+        assert_eq!(st.poll_half(&cx), Poll::Ready(Ok(ReadyHalf::First)));
         assert_eq!(st.poll_half(&cx), Poll::Pending);
         st.notify(2);
-        assert_eq!(st.poll_half(&cx), Poll::Ready(ReadyHalf::Second));
+        assert_eq!(st.poll_half(&cx), Poll::Ready(Ok(ReadyHalf::Second)));
         st.notify(3); // both halves pending
-        assert_eq!(st.take_half(), Some(ReadyHalf::First));
-        assert_eq!(st.take_half(), Some(ReadyHalf::Second));
+        assert_eq!(st.take_half(), Some(Err(Overrun)));
+        st.notify(2);
+        st.notify(1);
+        assert_eq!(st.poll_half(&cx), Poll::Ready(Err(Overrun)));
+        st.notify(2);
+        assert_eq!(st.take_half(), Some(Ok(ReadyHalf::Second)));
         assert_eq!(st.take_half(), None);
     }
 }

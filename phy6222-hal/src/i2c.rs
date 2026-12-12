@@ -770,17 +770,24 @@ impl<'d> I2cSlave<'d, Async> {
     async fn wait_slave_irq(&self, mask: Intr) {
         let r = self.regs;
         let irq = self.irq.unwrap();
+        let _cleanup = embassy_hal_internal::drop::OnDrop::new(|| {
+            r.intr_mask().write_value(Intr(0));
+            irq.line.unpend();
+            drop(irq.state.take());
+        });
         let mut armed = false;
         poll_fn(|cx| {
-            if armed && r.intr_mask().read().0 == 0 {
-                return Poll::Ready(());
-            }
+            // Register first: the ISR may consume the waker on any repoll.
             irq.state.register(cx.waker());
             if !armed {
                 armed = true;
                 r.intr_mask().write_value(mask);
             }
-            Poll::Pending
+            if r.intr_mask().read().0 == 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
         })
         .await;
     }
@@ -790,39 +797,15 @@ impl<'d> I2cSlave<'d, Async> {
     /// Incoming write bytes are stored in `rx_buf`; extra bytes beyond
     /// `rx_buf.len()` are drained and discarded so the bus never stalls.
     pub async fn listen_async(&mut self, rx_buf: &mut [u8]) -> Result<SlaveCommand, Error> {
-        let r = self.regs;
-        let mut received = 0usize;
+        let mut received = 0;
         let mut mask = Intr(0);
         mask.set_rx_full(true);
         mask.set_rd_req(true);
         mask.set_stop_det(true);
         mask.set_rx_over(true);
-
         loop {
-            while r.status().read().rfne() {
-                let b = r.data_cmd().read().dat();
-                if received < rx_buf.len() {
-                    rx_buf[received] = b;
-                    received += 1;
-                }
-            }
-            let raw = r.raw_intr_stat().read();
-            if raw.rx_over() {
-                let _ = r.clr_rx_over().read();
-                return Err(Error::Overrun);
-            }
-            if raw.rd_req() {
-                return Ok(if received > 0 {
-                    SlaveCommand::WriteRead(received)
-                } else {
-                    SlaveCommand::Read
-                });
-            }
-            if raw.stop_det() {
-                let _ = r.clr_stop_det().read();
-                if received > 0 {
-                    return Ok(SlaveCommand::Write(received));
-                }
+            if let Some(command) = self.poll_command(rx_buf, &mut received)? {
+                return Ok(command);
             }
             self.wait_slave_irq(mask).await;
         }
@@ -910,35 +893,35 @@ impl<'d, M> I2cSlave<'d, M> {
         })
     }
 
+    fn poll_command(&self, rx_buf: &mut [u8], received: &mut usize) -> Result<Option<SlaveCommand>, Error> {
+        let r = self.regs;
+        // Snapshot the boundary before draining, so a final byte arriving
+        // alongside STOP cannot be left for the next transaction.
+        let raw = r.raw_intr_stat().read();
+        while r.status().read().rfne() {
+            let b = r.data_cmd().read().dat();
+            if let Some(slot) = rx_buf.get_mut(*received) {
+                *slot = b;
+            }
+            *received += 1;
+        }
+        if raw.rx_over() {
+            let _ = r.clr_rx_over().read();
+            return Err(Error::Overrun);
+        }
+        if raw.stop_det() {
+            let _ = r.clr_stop_det().read();
+        }
+        Ok(slave_command(*received, rx_buf.len(), raw.stop_det(), raw.rd_req()))
+    }
+
     /// Blocking version of [`I2cSlave::listen_async`].
     pub fn blocking_listen(&mut self, rx_buf: &mut [u8]) -> Result<SlaveCommand, Error> {
-        let r = self.regs;
-        let mut received = 0usize;
+        let mut received = 0;
+
         loop {
-            while r.status().read().rfne() {
-                let b = r.data_cmd().read().dat();
-                if received < rx_buf.len() {
-                    rx_buf[received] = b;
-                    received += 1;
-                }
-            }
-            let raw = r.raw_intr_stat().read();
-            if raw.rx_over() {
-                let _ = r.clr_rx_over().read();
-                return Err(Error::Overrun);
-            }
-            if raw.rd_req() {
-                return Ok(if received > 0 {
-                    SlaveCommand::WriteRead(received)
-                } else {
-                    SlaveCommand::Read
-                });
-            }
-            if raw.stop_det() {
-                let _ = r.clr_stop_det().read();
-                if received > 0 {
-                    return Ok(SlaveCommand::Write(received));
-                }
+            if let Some(command) = self.poll_command(rx_buf, &mut received)? {
+                return Ok(command);
             }
         }
     }
@@ -966,6 +949,16 @@ impl<'d, M> I2cSlave<'d, M> {
                 return Ok(sent);
             }
         }
+    }
+}
+
+fn slave_command(received: usize, capacity: usize, stop: bool, read: bool) -> Option<SlaveCommand> {
+    let stored = received.min(capacity);
+    match (received > 0, stop, read) {
+        (true, true, _) => Some(SlaveCommand::Write(stored)),
+        (true, false, true) => Some(SlaveCommand::WriteRead(stored)),
+        (false, _, true) => Some(SlaveCommand::Read),
+        _ => None,
     }
 }
 
@@ -1078,6 +1071,15 @@ mod tests {
         assert_eq!(decode_abort(TxAbrtSource(1 << 3)), Error::DataNack);
         assert_eq!(decode_abort(TxAbrtSource((1 << 12) | 1)), Error::ArbitrationLost);
         assert_eq!(decode_abort(TxAbrtSource(1 << 9)), Error::Abort(1 << 9));
+    }
+
+    #[test]
+    fn slave_tracks_discarded_bytes_and_stop_boundaries() {
+        assert_eq!(slave_command(3, 0, true, false), Some(SlaveCommand::Write(0)));
+        assert_eq!(slave_command(1, 0, false, true), Some(SlaveCommand::WriteRead(0)));
+        assert_eq!(slave_command(7, 2, true, true), Some(SlaveCommand::Write(2)));
+        assert_eq!(slave_command(0, 2, false, true), Some(SlaveCommand::Read));
+        assert_eq!(slave_command(0, 2, true, false), None);
     }
 
     #[test]

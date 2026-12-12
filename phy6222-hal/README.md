@@ -28,7 +28,7 @@ are bound at compile time with `bind_interrupts!`.
 | `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` | Compile-checked; needs devboard validation |
 | `adc`    | `Adc`: async/blocking one-shot, 6 single-ended inputs + VDD + 3 differential pairs (`DiffChannel`), calibrated mV | Compile & unit-tested; needs devboard validation |
 | `voice`  | `Voice`: DMIC (digital mic) & AMIC (PGA analog mic) audio capture (8–64 kHz, PCM/A-law/µ-law/CVSD, ping-pong IRQ streaming) | Compile & unit-tested; needs devboard validation |
-| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM M2M & peripheral M2P/P2M across all 4 channels (`split()`, ch0 up to 2,047 items, ch1–3 up to 31 items, cancellation-safe) | Compile & unit-tested; needs devboard validation |
+| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM M2M & peripheral M2P/P2M across all 4 channels (`split()`, ch0 up to 2,047 items, ch1–3 up to 31 items, unsafe async: never leak a pending transfer) | Compile & unit-tested; needs devboard validation |
 | `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | Compile & unit-tested; needs devboard validation |
 | `qdec`   | Hardware quadrature decoder (X/Y/Z axes, 1×/2×/4×, optional index), polled & async | Compile & unit-tested; needs devboard validation |
 | `kscan`  | Hardware key matrix scanner (up to 11×12, compile-time row/col pins, ghost filter), polled & async | Compile & unit-tested; needs devboard validation |
@@ -38,7 +38,7 @@ are bound at compile time with `bind_interrupts!`.
 - `time-driver` *(default)*: `embassy-time` driver using RTC + TIMER5.
 - `defmt`: `defmt::Format` derives on HAL errors, configs, and Embassy dependencies.
 - `rom-boot`: prepends a Cortex-M `[initial_sp, reset_entry]` vector header at `0x1FFF1838` so the stock PHY6222 mask ROM can boot the image directly from flash without a custom second-stage bootloader.
-- `xip`: executes `.text` and `.rodata` directly from the 512 KB SPI NOR flash via the hardware XIP cache (`0x11010100..0x1107F000`, ~443 KB), while keeping startup, flash/power `.ramfunc` routines, `.data`, `.bss`, and the stack in SRAM (implies `rom-boot`).
+- `xip`: executes `.text` and `.rodata` directly from the 512 KB SPI NOR flash via the hardware XIP cache (`0x11010100..0x1107E000`, ~439 KB), while keeping startup, flash/power `.ramfunc` routines, `.data`, `.bss`, and the stack in SRAM (implies `rom-boot`).
 - `ble-hci`: enables `ble::hci` (`PhyHciState`, `PhyHciTransport`, `PhyHciRunner`) implementing `bt_hci::transport::Transport` for `bt_hci::controller::ExternalController` and `trouble-host`.
 
 ## Quickstart (Stable Rust)
@@ -55,7 +55,7 @@ cargo build --release --example ble_beacon --features rom-boot
 python3 tools/phy6222_flash.py pack \
     target/thumbv6m-none-eabi/release/examples/ble_beacon -o ble_beacon.hex
 
-# Build & pack a standalone XIP + trouble-host BLE 5.0 GATT server (~443 KB code space):
+# Build & pack a standalone XIP + trouble-host BLE 5.0 GATT server (~439 KB code space):
 cargo build --release --example ble_gatt --features ble-hci,xip
 python3 tools/phy6222_flash.py pack \
     target/thumbv6m-none-eabi/release/examples/ble_gatt -o ble_gatt_xip.hex
@@ -91,7 +91,7 @@ Examples:
 - [ble_beacon](examples/ble_beacon.rs): pure-Rust BLE 1M BTHome v2 advertising beacon on channels 37/38/39
 - [sleep_wakeup](examples/sleep_wakeup.rs): battery-powered async BLE 1M sensor with ADC VDD, retained counter, flash deep sleep, and RTC/GPIO wake
 - [peripherals](examples/peripherals.rs): interrupt-driven I²C, SPI, ADC, TIM6 async delay, GPIO, PWM, watchdog, and RNG
-- [self_test](examples/self_test.rs): all-in-one zero-jumper hardware bring-up harness reporting `[PASS]`/`[FAIL]` over UART0 (clocks, AON retained regs, RTC/TIM6, AES-128 KAT, RNG, 4-channel concurrent async DMA, ADC VDD, PWM, SPI NOR Flash + `BondStore`, and async BLE 1M beacon)
+- [self_test](examples/self_test.rs): all-in-one zero-jumper hardware bring-up harness reporting `[PASS]`/`[FAIL]` over UART0 (clocks, AON retained regs, RTC/TIM6, AES-128 KAT, RNG, 4-channel concurrent async DMA, ADC VDD, PWM, read-only SPI NOR IDs, and async BLE 1M beacon)
 - [input_hid](examples/input_hid.rs): async KSCAN key matrix + QDEC rotary encoder + scannable BLE 1M advertising (`SCAN_REQ`/`SCAN_RSP`)
 - [ble_peripheral](examples/ble_peripheral.rs): connectable BLE peripheral (`ADV_IND` + `PeripheralConn` hardware `RTLP` loop; with `--features ble-hci,xip`, `bt-hci` `ExternalController` running from XIP flash)
 - [ble_gatt](examples/ble_gatt.rs): full `trouble-host` 0.8 BLE 5.0 GATT Server (Battery Service with ADC VDD notifications + custom LED control service + LESC pairing/bonding persisted via `ble::bond::BondStore` + hardware AES-CCM), executing from XIP flash (`--features ble-hci,xip`)
@@ -105,8 +105,12 @@ Examples:
   blocking transfers mask interrupts, so avoid long transactions while receiving radio frames.
 - Dropping an async bus transfer resets the controller, not the external device.
   The caller still owns SPI chip select. Blocking SPI and ADC calls return `Result`.
-- DMA rejects invalid inputs before starting. A post-start timeout or hardware
-  fault resets the SoC rather than returning buffers that DMA might still access.
+- Async DMA (including SPI DMA) borrows buffers and is `unsafe`. Once polled,
+  complete or drop the future before reusing its resources. Never forget it.
+  Cancellation drains memory copies or disables the peripheral DMA channel.
+  Hardware faults, blocking DMA timeouts and unacknowledged disables reset the SoC.
+- Voice reads return `Err(Overrun)` if capture overtakes the reader. Discard
+  the destination contents and retry for a fresh frame.
 - TIM1–TIM4 are reserved for ROM/radio, TIM5 for Embassy. Do not reconfigure
   the shared RTC. External BLE stacks must not share the AES engine concurrently.
 
@@ -117,10 +121,13 @@ By default (`ld/link_sram.x`), the image runs entirely from SRAM
 `[_app_stack_top, _app_start]` at `0x1FFF1838` for stock mask ROM flash boot via
 `tools/phy6222_flash.py`. With `--features xip` (`ld/link_xip.x`, implies
 `rom-boot`), `.text` and `.rodata` execute directly from the hardware XIP cache
-at `0x11010100..0x1107F000` (~443 KB) while startup, flash/power `.ramfunc`
+at `0x11010100..0x1107E000` (~439 KB) while startup, flash/power `.ramfunc`
 routines, `.data`, `.bss`, and the stack stay in SRAM. Without `rom-boot`, a
 second-stage bootloader copies the SRAM image to `0x1FFF1838` and jumps directly
 to `_app_start` with boot info in `r0` (`sys::boot_info()`).
+
+The XIP linker and ROM image packer reserve flash offsets `0x7E000..0x80000`
+for the BLE examples' two bond sectors. The self-test only reads flash IDs.
 
 The mask ROM owns the vector table and dispatches interrupts through a RAM
 jump table at `0x1FFF0000`. `init` fills that table from the PAC's
