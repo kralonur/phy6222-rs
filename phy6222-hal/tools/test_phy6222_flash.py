@@ -50,6 +50,16 @@ class Phy6222FlashTests(unittest.TestCase):
         self.assertGreaterEqual(len(placed), 1)
         self.assertEqual(struct.unpack_from("<I", tbl, 8)[0], pf.DEFAULT_ENTRY_ADDR)
 
+    def test_reserves_both_bond_sectors(self):
+        last = pf.Segment(load_addr=0x1107_DFFC, data=b"1234")
+        pf.build_rom_boot_image([last], check_vector=False)
+        for addr in (0x1107_DFFD, 0x1107_E000, 0x1107_F000):
+            with self.assertRaisesRegex(ValueError, "bond storage"):
+                pf.build_rom_boot_image([pf.Segment(load_addr=addr, data=b"1234")], check_vector=False)
+        with self.assertRaisesRegex(ValueError, "bond storage"):
+            pf.build_rom_boot_image([last, pf.Segment(load_addr=pf.DEFAULT_ENTRY_ADDR, data=b"abcd")],
+                                    payload_flash_off=0x7DFFC, check_vector=False)
+
     def test_xip_and_sram_segments_pack_without_overlap(self):
         # Small SRAM segment fits below XIP 0x11010100 (offset 0x10100)
         sram = pf.Segment(

@@ -3,7 +3,7 @@
  * Keeps startup vectors, `.ramfunc` (flash erase/program, sleep, reset),
  * interrupt vector table, `.data`, `.bss`, and the stack in SRAM
  * (`0x1FFF1838..0x20000000`), while placing `.text` and `.rodata` in the
- * hardware XIP flash window (`0x11010100..0x1107F000`, ~443 KB).
+ * hardware XIP flash window (`0x11010100..0x1107E000`, ~439 KB).
  *
  * Pack with `tools/phy6222_flash.py pack` (requires `--features xip`, which
  * implies `rom-boot`).
@@ -13,7 +13,7 @@ MEMORY
   jumptbl (rw)  : ORIGIN = 0x1FFF0000, LENGTH = 0x400
   gcfgtbl (rw)  : ORIGIN = 0x1FFF0400, LENGTH = 0x400
   sram    (rwx) : ORIGIN = 0x1FFF1838, LENGTH = 0xE7C8
-  flash   (rx)  : ORIGIN = 0x11010100, LENGTH = 0x6EF00
+  flash   (rx)  : ORIGIN = 0x11010100, LENGTH = 0x6DF00
 }
 
 INCLUDE rom.x

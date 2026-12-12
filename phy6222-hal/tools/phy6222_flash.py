@@ -139,6 +139,10 @@ def build_rom_boot_image(
             next_off += (len(seg.data) + 3) & ~3
         else:
             faddr = seg.load_addr - PHY_FLASH_BASE
+        # Reserve the last two sectors for BLE bonds, including when SRAM
+        # copy data is relocated above XIP.
+        if faddr + len(seg.data) > 0x7E000:
+            raise ValueError("segment overlaps reserved bond storage or exceeds flash")
         placed.append(Segment(load_addr=seg.load_addr, data=seg.data, flash_off=faddr))
         header.extend(struct.pack("<IIII", faddr, len(seg.data), seg.load_addr, 0xFFFF_FFFF))
 
