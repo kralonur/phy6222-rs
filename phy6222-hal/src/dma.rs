@@ -9,10 +9,16 @@
 //! `DMAC` interrupt-driven async transfers, and [`Dma::split`] to hand out all
 //! four independent hardware channels (`ch0`..=`ch3`) to concurrent Embassy tasks.
 //!
-//! Safety guarantee: a hardware error or timeout **after starting a transfer
-//! resets the SoC**, and dropping an in-flight async transfer waits for the
-//! channel to finish before releasing borrowed buffers, preventing DMA
-//! use-after-free.
+//! Async transfers borrow DMA buffers. Never leak a pending transfer. Drop
+//! stops peripheral channels and drains memory copies before returning.
+//! Faults and failure to acknowledge shutdown remain fail-stop.
+//!
+//! ```compile_fail,E0133
+//! use phy6222_hal::dma::{Async, DmaChannel};
+//! fn leak(ch: &mut DmaChannel<'_, Async>, dst: &mut [u8]) {
+//!     core::mem::forget(ch.fill_async(42, dst));
+//! }
+//! ```
 
 use crate::interrupt::typelevel::{Binding, DMAC, Handler, Interrupt as TypeInterrupt};
 use crate::interrupt::{InterruptExt, Priority};
@@ -349,6 +355,7 @@ impl<'d, M> DmaChannel<'d, M> {
             src.len() as u32,
             CTL_COPY_U8,
             0,
+            || {},
         )
     }
 
@@ -367,6 +374,7 @@ impl<'d, M> DmaChannel<'d, M> {
             src.len() as u32,
             CTL_COPY_U32,
             0,
+            || {},
         )
     }
 
@@ -386,6 +394,7 @@ impl<'d, M> DmaChannel<'d, M> {
             dst.len() as u32,
             CTL_FILL_U8,
             0,
+            || {},
         );
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
@@ -407,6 +416,7 @@ impl<'d, M> DmaChannel<'d, M> {
             dst.len() as u32,
             CTL_FILL_U32,
             0,
+            || {},
         );
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
@@ -431,6 +441,7 @@ impl<'d, M> DmaChannel<'d, M> {
             src.len() as u32,
             CTL_M2P_U8,
             req.cfg_h_bits(),
+            || {},
         )
     }
 
@@ -441,6 +452,15 @@ impl<'d, M> DmaChannel<'d, M> {
     /// The caller must own the target peripheral and have enabled its hardware
     /// DMA RX request before calling this method.
     pub unsafe fn read_peripheral(&mut self, req: RxRequest, dst: &mut [u8]) -> Result<(), Error> {
+        unsafe { self.read_triggered(req, dst, || {}) }
+    }
+
+    pub(crate) unsafe fn read_triggered(
+        &mut self,
+        req: RxRequest,
+        dst: &mut [u8],
+        start: impl FnOnce(),
+    ) -> Result<(), Error> {
         let dst_addr = dst.as_mut_ptr() as usize;
         validate_buf(self.ch, dst_addr, dst.len())?;
         if dst.is_empty() {
@@ -453,6 +473,7 @@ impl<'d, M> DmaChannel<'d, M> {
             dst.len() as u32,
             CTL_P2M_U8,
             req.cfg_h_bits(),
+            start,
         )
     }
 }
@@ -460,9 +481,10 @@ impl<'d, M> DmaChannel<'d, M> {
 impl DmaChannel<'_, Async> {
     /// Interrupt-driven async byte copy in main SRAM (up to [`Self::max_len`] bytes).
     ///
-    /// Cancellation-safe: dropping the future mid-transfer waits until the
-    /// hardware channel finishes before releasing the borrowed slices.
-    pub async fn copy_async(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn copy_async(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
         validate_copy(self.ch, src_addr, src.len(), dst_addr, dst.len(), 1)?;
@@ -476,12 +498,17 @@ impl DmaChannel<'_, Async> {
             src.len() as u32,
             CTL_COPY_U8,
             0,
+            || {},
         )
         .await
     }
 
     /// Interrupt-driven async 32-bit word copy in main SRAM (up to [`Self::max_len`] words).
-    pub async fn copy_u32_async(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn copy_u32_async(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
         validate_copy(self.ch, src_addr, src.len(), dst_addr, dst.len(), 4)?;
@@ -495,12 +522,17 @@ impl DmaChannel<'_, Async> {
             src.len() as u32,
             CTL_COPY_U32,
             0,
+            || {},
         )
         .await
     }
 
     /// Interrupt-driven async byte fill in main SRAM (up to [`Self::max_len`] bytes).
-    pub async fn fill_async(&mut self, value: u8, dst: &mut [u8]) -> Result<(), Error> {
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn fill_async(&mut self, value: u8, dst: &mut [u8]) -> Result<(), Error> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
@@ -515,6 +547,7 @@ impl DmaChannel<'_, Async> {
             dst.len() as u32,
             CTL_FILL_U8,
             0,
+            || {},
         )
         .await;
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
@@ -522,7 +555,11 @@ impl DmaChannel<'_, Async> {
     }
 
     /// Interrupt-driven async 32-bit word fill in main SRAM (up to [`Self::max_len`] words).
-    pub async fn fill_u32_async(&mut self, value: u32, dst: &mut [u32]) -> Result<(), Error> {
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn fill_u32_async(&mut self, value: u32, dst: &mut [u32]) -> Result<(), Error> {
         let pattern = Cell::new(value);
         let src_addr = pattern.as_ptr() as usize;
         let dst_addr = dst.as_mut_ptr() as usize;
@@ -537,6 +574,7 @@ impl DmaChannel<'_, Async> {
             dst.len() as u32,
             CTL_FILL_U32,
             0,
+            || {},
         )
         .await;
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
@@ -548,7 +586,7 @@ impl DmaChannel<'_, Async> {
     ///
     /// # Safety
     /// The caller must own the target peripheral and have enabled its hardware
-    /// DMA TX request before awaiting this future.
+    /// DMA TX request before awaiting this future. Never leak a pending transfer.
     pub async unsafe fn write_peripheral_async(&mut self, req: TxRequest, src: &[u8]) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         validate_buf(self.ch, src_addr, src.len())?;
@@ -562,6 +600,7 @@ impl DmaChannel<'_, Async> {
             src.len() as u32,
             CTL_M2P_U8,
             req.cfg_h_bits(),
+            || {},
         )
         .await
     }
@@ -571,8 +610,17 @@ impl DmaChannel<'_, Async> {
     ///
     /// # Safety
     /// The caller must own the target peripheral and have enabled its hardware
-    /// DMA RX request before awaiting this future.
+    /// DMA RX request before awaiting this future. Never leak a pending transfer.
     pub async unsafe fn read_peripheral_async(&mut self, req: RxRequest, dst: &mut [u8]) -> Result<(), Error> {
+        unsafe { self.read_triggered_async(req, dst, || {}).await }
+    }
+
+    pub(crate) async unsafe fn read_triggered_async(
+        &mut self,
+        req: RxRequest,
+        dst: &mut [u8],
+        start: impl FnOnce(),
+    ) -> Result<(), Error> {
         let dst_addr = dst.as_mut_ptr() as usize;
         validate_buf(self.ch, dst_addr, dst.len())?;
         if dst.is_empty() {
@@ -585,6 +633,7 @@ impl DmaChannel<'_, Async> {
             dst.len() as u32,
             CTL_P2M_U8,
             req.cfg_h_bits(),
+            start,
         )
         .await
     }
@@ -601,7 +650,7 @@ impl<M> Drop for DmaChannel<'_, M> {
 /// Exclusive access to the DMA controller (blocking or async).
 pub struct Dma<'d, M = Blocking> {
     _peripheral: Peri<'d, peripherals::DMAC>,
-    _mode: PhantomData<M>,
+    ch0: DmaChannel<'d, M>,
 }
 
 impl<'d> Dma<'d, Blocking> {
@@ -610,7 +659,11 @@ impl<'d> Dma<'d, Blocking> {
         init_dmac();
         Self {
             _peripheral: peripheral,
-            _mode: PhantomData,
+            ch0: DmaChannel {
+                ch: 0,
+                _lifetime: PhantomData,
+                _mode: PhantomData,
+            },
         }
     }
 }
@@ -628,58 +681,48 @@ impl<'d> Dma<'d, Async> {
         unsafe { DMAC::enable() };
         Self {
             _peripheral: peripheral,
-            _mode: PhantomData,
+            ch0: DmaChannel {
+                ch: 0,
+                _lifetime: PhantomData,
+                _mode: PhantomData,
+            },
         }
     }
 
     /// Interrupt-driven async byte copy on channel 0 (up to [`MAX_COPY_LEN`] bytes).
-    pub async fn copy_async(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        let src_addr = src.as_ptr() as usize;
-        let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(0, src_addr, src.len(), dst_addr, dst.len(), 1)?;
-        if src.is_empty() {
-            return Ok(());
-        }
-        transfer_async(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U8, 0).await
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn copy_async(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
+        unsafe { self.ch0.copy_async(src, dst).await }
     }
 
     /// Interrupt-driven async 32-bit word copy on channel 0 (up to [`MAX_COPY_LEN`] words).
-    pub async fn copy_u32_async(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
-        let src_addr = src.as_ptr() as usize;
-        let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(0, src_addr, src.len(), dst_addr, dst.len(), 4)?;
-        if src.is_empty() {
-            return Ok(());
-        }
-        transfer_async(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U32, 0).await
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn copy_u32_async(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
+        unsafe { self.ch0.copy_u32_async(src, dst).await }
     }
 
     /// Interrupt-driven async byte fill on channel 0 (up to [`MAX_COPY_LEN`] bytes).
-    pub async fn fill_async(&mut self, value: u8, dst: &mut [u8]) -> Result<(), Error> {
-        let pattern = Cell::new(value);
-        let src_addr = pattern.as_ptr() as usize;
-        let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(0, src_addr, dst_addr, dst.len(), 1)?;
-        if dst.is_empty() {
-            return Ok(());
-        }
-        let res = transfer_async(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U8, 0).await;
-        let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
-        res
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn fill_async(&mut self, value: u8, dst: &mut [u8]) -> Result<(), Error> {
+        unsafe { self.ch0.fill_async(value, dst).await }
     }
 
     /// Interrupt-driven async 32-bit word fill on channel 0 (up to [`MAX_COPY_LEN`] words).
-    pub async fn fill_u32_async(&mut self, value: u32, dst: &mut [u32]) -> Result<(), Error> {
-        let pattern = Cell::new(value);
-        let src_addr = pattern.as_ptr() as usize;
-        let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(0, src_addr, dst_addr, dst.len(), 4)?;
-        if dst.is_empty() {
-            return Ok(());
-        }
-        let res = transfer_async(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U32, 0).await;
-        let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
-        res
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn fill_u32_async(&mut self, value: u32, dst: &mut [u32]) -> Result<(), Error> {
+        unsafe { self.ch0.fill_u32_async(value, dst).await }
     }
 }
 
@@ -688,13 +731,8 @@ impl<'d, M> Dma<'d, M> {
     /// (`ch0`..=`ch3`) that can be used concurrently from separate Embassy tasks.
     pub fn split(self) -> DmaChannels<'d, M> {
         critical_section::with(|_| DMA_REFS.store(NUM_CHANNELS as u8, Ordering::Relaxed));
-        core::mem::forget(self);
         DmaChannels {
-            ch0: DmaChannel {
-                ch: 0,
-                _lifetime: PhantomData,
-                _mode: PhantomData,
-            },
+            ch0: self.ch0,
             ch1: DmaChannel {
                 ch: 1,
                 _lifetime: PhantomData,
@@ -719,64 +757,25 @@ impl<'d, M> Dma<'d, M> {
     /// Empty slices succeed without programming DMA. A hardware error or a
     /// timeout **after starting the transfer resets the SoC**.
     pub fn copy(&mut self, src: &[u8], dst: &mut [u8]) -> Result<(), Error> {
-        let src_addr = src.as_ptr() as usize;
-        let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(0, src_addr, src.len(), dst_addr, dst.len(), 1)?;
-        if src.is_empty() {
-            return Ok(());
-        }
-        transfer_blocking(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U8, 0)
+        self.ch0.copy(src, dst)
     }
 
     /// Copy equal-length 32-bit word slices in main SRAM, up to [`MAX_COPY_LEN`]
     /// words (8,188 bytes, channel 0, blocking).
     pub fn copy_u32(&mut self, src: &[u32], dst: &mut [u32]) -> Result<(), Error> {
-        let src_addr = src.as_ptr() as usize;
-        let dst_addr = dst.as_mut_ptr() as usize;
-        validate_copy(0, src_addr, src.len(), dst_addr, dst.len(), 4)?;
-        if src.is_empty() {
-            return Ok(());
-        }
-        transfer_blocking(0, src_addr as u32, dst_addr as u32, src.len() as u32, CTL_COPY_U32, 0)
+        self.ch0.copy_u32(src, dst)
     }
 
     /// Fill `dst` (in main SRAM, up to [`MAX_COPY_LEN`] bytes) with `value`
     /// using a fixed-source-address DMA transfer (channel 0, blocking).
     pub fn fill(&mut self, value: u8, dst: &mut [u8]) -> Result<(), Error> {
-        let pattern = Cell::new(value);
-        let src_addr = pattern.as_ptr() as usize;
-        let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(0, src_addr, dst_addr, dst.len(), 1)?;
-        if dst.is_empty() {
-            return Ok(());
-        }
-        let res = transfer_blocking(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U8, 0);
-        // Keep `pattern` materialized in SRAM until after DMA completes.
-        let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
-        res
+        self.ch0.fill(value, dst)
     }
 
     /// Fill `dst` (in main SRAM, up to [`MAX_COPY_LEN`] 32-bit words / 8,188 bytes)
     /// with `value` using a fixed-source-address 32-bit DMA transfer (channel 0, blocking).
     pub fn fill_u32(&mut self, value: u32, dst: &mut [u32]) -> Result<(), Error> {
-        let pattern = Cell::new(value);
-        let src_addr = pattern.as_ptr() as usize;
-        let dst_addr = dst.as_mut_ptr() as usize;
-        validate_fill(0, src_addr, dst_addr, dst.len(), 4)?;
-        if dst.is_empty() {
-            return Ok(());
-        }
-        let res = transfer_blocking(0, src_addr as u32, dst_addr as u32, dst.len() as u32, CTL_FILL_U32, 0);
-        let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
-        res
-    }
-}
-
-impl<M> Drop for Dma<'_, M> {
-    fn drop(&mut self) {
-        if critical_section::with(|_| release_dma_ref()) {
-            shutdown_dmac();
-        }
+        self.ch0.fill_u32(value, dst)
     }
 }
 
@@ -839,6 +838,7 @@ fn transfer_blocking(
     count: u32,
     ctl: u32,
     cfg_h_periph: u32,
+    start: impl FnOnce(),
 ) -> Result<(), Error> {
     let d = pac::DMAC;
     let bit = ch_bit(ch);
@@ -851,6 +851,7 @@ fn transfer_blocking(
     // Publish all buffer initialization and register writes before enabling DMA.
     cortex_m::asm::dmb();
     d.ch_en().write_value(we | bit);
+    start();
 
     // From here, there is no path back to the caller without completion and
     // acknowledgement of channel disable.
@@ -866,6 +867,7 @@ async fn transfer_async(
     count: u32,
     ctl: u32,
     cfg_h_periph: u32,
+    start: impl FnOnce(),
 ) -> Result<(), Error> {
     let d = pac::DMAC;
     let bit = ch_bit(ch);
@@ -875,13 +877,13 @@ async fn transfer_async(
     irq.clear();
     program_channel(ch, src_addr, dst_addr, count, ctl, cfg_h_periph)?;
 
-    // If this future is dropped before the ISR finishes, mask the channel's IRQ
-    // and spin until hardware completion so borrowed buffers stay valid.
+    // A peripheral can stop requesting data forever. Use the SDK channel
+    // disable sequence rather than waiting for another request.
     let _guard = OnDrop::new(|| {
         d.mask_tfr().write_value(we);
         d.mask_err().write_value(we);
-        if d.ch_en().read() & bit != 0 {
-            wait_for(ch, || d.raw_tfr().read() & bit != 0);
+        if ctl != CTL_P2M_U8 && ctl != CTL_M2P_U8 && d.ch_en().read() & bit != 0 {
+            wait_for(ch, || d.raw_tfr().read() & bit != 0 || d.ch_en().read() & bit == 0);
         }
         finish_channel(ch);
         irq.clear();
@@ -892,6 +894,7 @@ async fn transfer_async(
     d.mask_err().write_value(we | bit);
     cortex_m::asm::dmb();
     d.ch_en().write_value(we | bit);
+    start();
 
     let res = poll_fn(|cx| irq.poll_result(cx)).await;
     core::mem::forget(_guard);
@@ -923,9 +926,7 @@ fn wait_for(ch: u8, mut done: impl FnMut() -> bool) {
             return;
         }
     }
-    // A channel-disable readback or a peripheral reset is not documented as a
-    // substitute for RawTfr when accesses may still be outstanding. Do not
-    // resume Rust execution with the borrowed buffers in either failure case.
+    // Never return borrowed memory after a fault or unacknowledged disable.
     crate::sys::reset();
 }
 
@@ -980,7 +981,7 @@ fn validate_buf(ch: u8, addr: usize, len: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn in_sram(addr: usize, len: usize) -> bool {
+pub(crate) fn in_sram(addr: usize, len: usize) -> bool {
     addr >= SRAM_START && addr.checked_add(len).is_some_and(|end| end <= SRAM_END)
 }
 

@@ -372,8 +372,7 @@ impl<'d, M> Spi<'d, M> {
             r.dmacr().write_value(0x01); // RDMAE
             r.ssienr().write_value(1);
             // Writing one dummy byte triggers `chunk.len()` SCK frames in Tmod::RX.
-            r.dr().write_value(0);
-            unsafe { dma_ch.read_peripheral(req, chunk) }.map_err(Error::Dma)?;
+            unsafe { dma_ch.read_triggered(req, chunk, || r.dr().write_value(0)) }.map_err(Error::Dma)?;
             let start = sys::fine_time();
             while !is_idle(r)? {
                 if sys::fine_delta(sys::fine_time(), start) >= self.timeout_us {
@@ -390,7 +389,11 @@ impl<'d, M> Spi<'d, M> {
     /// Reads `rx` (which must reside in main SRAM) over SPI using an async DMA
     /// channel (`DMAC` interrupt-driven, RX-only mode `Tmod::RX`). Automatically
     /// chunks buffers larger than `dma_ch.max_len()`.
-    pub async fn read_dma_async(
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn read_dma_async(
         &mut self,
         dma_ch: &mut DmaChannel<'_, dma::Async>,
         rx: &mut [u8],
@@ -415,8 +418,12 @@ impl<'d, M> Spi<'d, M> {
             r.dmardlr().write_value(0);
             r.dmacr().write_value(0x01); // RDMAE
             r.ssienr().write_value(1);
-            r.dr().write_value(0);
-            unsafe { dma_ch.read_peripheral_async(req, chunk).await }.map_err(Error::Dma)?;
+            with_timeout(dma_deadline(timeout, baud, chunk.len()), unsafe {
+                dma_ch.read_triggered_async(req, chunk, || r.dr().write_value(0))
+            })
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(Error::Dma)?;
             if !is_idle(r)? {
                 with_timeout(timeout, async {
                     loop {
@@ -441,7 +448,11 @@ impl<'d, M> Spi<'d, M> {
     ///
     /// Both `rx` and `tx` must have equal lengths and reside in main SRAM.
     /// Automatically chunks transfers to `tx_dma.max_len().min(rx_dma.max_len())`.
-    pub async fn transfer_dma_async(
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn transfer_dma_async(
         &mut self,
         tx_dma: &mut DmaChannel<'_, dma::Async>,
         rx_dma: &mut DmaChannel<'_, dma::Async>,
@@ -454,6 +465,10 @@ impl<'d, M> Spi<'d, M> {
         if tx.is_empty() {
             return Ok(());
         }
+        if !dma::in_sram(tx.as_ptr() as usize, tx.len()) || !dma::in_sram(rx.as_ptr() as usize, rx.len()) {
+            return Err(Error::Dma(dma::Error::NotInSram));
+        }
+        let timeout = Duration::from_micros(u64::from(self.timeout_us));
         let r = self.regs;
         let saved_cr0 = r.cr0().read();
         let baud = r.baudr().read();
@@ -467,15 +482,17 @@ impl<'d, M> Spi<'d, M> {
         let rx_req = self.rx_dma_request();
         let max = tx_dma.max_len().min(rx_dma.max_len());
         for (rx_chunk, tx_chunk) in rx.chunks_mut(max).zip(tx.chunks(max)) {
-            let (rx_res, tx_res) = join2(unsafe { rx_dma.read_peripheral_async(rx_req, rx_chunk) }, unsafe {
-                tx_dma.write_peripheral_async(tx_req, tx_chunk)
-            })
-            .await;
-            rx_res.map_err(Error::Dma)?;
-            tx_res.map_err(Error::Dma)?;
+            with_timeout(
+                dma_deadline(timeout, baud, rx_chunk.len()),
+                try_join_dma(unsafe { rx_dma.read_peripheral_async(rx_req, rx_chunk) }, unsafe {
+                    tx_dma.write_peripheral_async(tx_req, tx_chunk)
+                }),
+            )
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(Error::Dma)?;
         }
 
-        let timeout = Duration::from_micros(u64::from(self.timeout_us));
         if !is_idle(r)? {
             with_timeout(timeout, async {
                 loop {
@@ -532,7 +549,15 @@ impl<'d, M> Spi<'d, M> {
     /// Streams `tx` (which must reside in main SRAM) over SPI using an async
     /// DMA channel (`DMAC` interrupt-driven, TX-only mode; received bytes are
     /// ignored). Automatically chunks buffers larger than `dma_ch.max_len()`.
-    pub async fn write_dma_async(&mut self, dma_ch: &mut DmaChannel<'_, dma::Async>, tx: &[u8]) -> Result<(), Error> {
+    ///
+    /// # Safety
+    /// Once polled, the future must complete or be dropped in place before
+    /// reusing the channel or buffers. Never leak a pending transfer.
+    pub async unsafe fn write_dma_async(
+        &mut self,
+        dma_ch: &mut DmaChannel<'_, dma::Async>,
+        tx: &[u8],
+    ) -> Result<(), Error> {
         if tx.is_empty() {
             return Ok(());
         }
@@ -549,11 +574,16 @@ impl<'d, M> Spi<'d, M> {
 
         let req = self.tx_dma_request();
         let max = dma_ch.max_len();
+        let timeout = Duration::from_micros(u64::from(self.timeout_us));
         for chunk in tx.chunks(max) {
-            unsafe { dma_ch.write_peripheral_async(req, chunk).await }.map_err(Error::Dma)?;
+            with_timeout(dma_deadline(timeout, baud, chunk.len()), unsafe {
+                dma_ch.write_peripheral_async(req, chunk)
+            })
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(Error::Dma)?;
         }
 
-        let timeout = Duration::from_micros(u64::from(self.timeout_us));
         if !is_idle(r)? {
             with_timeout(timeout, async {
                 loop {
@@ -616,6 +646,13 @@ impl<'d, M> Spi<'d, M> {
         op.complete = true;
         Ok(())
     }
+}
+
+// DMA reports only block completion. Allow the entire wire time in
+// addition to the configured no-progress timeout.
+fn dma_deadline(timeout: Duration, divider: u32, bytes: usize) -> Duration {
+    let cycles = bytes as u64 * 8 * u64::from(divider);
+    timeout + Duration::from_micros((cycles * 1_000_000).div_ceil(u64::from(sys::pclk_hz())))
 }
 
 fn divider(pclk: u32, sck: u32) -> u32 {
@@ -848,24 +885,23 @@ impl embedded_hal_async::spi::SpiBus<u8> for Spi<'_, Async> {
     }
 }
 
-async fn join2<A, B>(fa: impl Future<Output = A>, fb: impl Future<Output = B>) -> (A, B) {
-    let mut fa = pin!(fa);
-    let mut fb = pin!(fb);
-    let mut out_a = None;
-    let mut out_b = None;
+async fn try_join_dma(
+    rx: impl Future<Output = Result<(), dma::Error>>,
+    tx: impl Future<Output = Result<(), dma::Error>>,
+) -> Result<(), dma::Error> {
+    let mut rx = pin!(rx);
+    let mut tx = pin!(tx);
+    let (mut rx_done, mut tx_done) = (false, false);
     poll_fn(|cx| {
-        if out_a.is_none()
-            && let Poll::Ready(a) = fa.as_mut().poll(cx)
-        {
-            out_a = Some(a);
+        // Always arm RX first. An error drops the other transfer immediately.
+        if !rx_done {
+            rx_done = rx.as_mut().poll(cx)?.is_ready();
         }
-        if out_b.is_none()
-            && let Poll::Ready(b) = fb.as_mut().poll(cx)
-        {
-            out_b = Some(b);
+        if !tx_done {
+            tx_done = tx.as_mut().poll(cx)?.is_ready();
         }
-        if out_a.is_some() && out_b.is_some() {
-            Poll::Ready((out_a.take().unwrap(), out_b.take().unwrap()))
+        if rx_done && tx_done {
+            Poll::Ready(Ok(()))
         } else {
             Poll::Pending
         }
@@ -949,6 +985,17 @@ impl<'d> SpiSlave<'d, Async> {
     pub async fn transfer_async(&mut self, rx: &mut [u8], tx: &[u8]) -> Result<(), Error> {
         let r = self.regs;
         let irq = self.irq.unwrap();
+        let cleanup = embassy_hal_internal::drop::OnDrop::new(|| {
+            let waker = critical_section::with(|cs| {
+                r.imr().write_value(0);
+                r.ssienr().write_value(0); // discard both FIFOs
+                let _ = r.icr().read();
+                irq.line.unpend();
+                r.ssienr().write_value(1);
+                irq.waker.borrow(cs).take()
+            });
+            drop(waker);
+        });
         let mut transfer = Transfer::new(Buffers::Separate { rx, tx });
         while !transfer.done() {
             transfer.advance(r, true)?;
@@ -962,6 +1009,7 @@ impl<'d> SpiSlave<'d, Async> {
                 wait_interrupt(r, irq, mask).await;
             }
         }
+        core::mem::forget(cleanup);
         Ok(())
     }
 }
@@ -1072,6 +1120,17 @@ impl<M> Drop for SpiSlave<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplex_error_does_not_wait_for_stalled_peer() {
+        use core::future::{pending, ready};
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        let error = Err(dma::Error::NotInSram);
+        let mut tx_failed = pin!(try_join_dma(pending(), ready(error)));
+        assert_eq!(tx_failed.as_mut().poll(&mut cx), Poll::Ready(error));
+        let mut rx_failed = pin!(try_join_dma(ready(error), async { panic!("TX must not start") }));
+        assert_eq!(rx_failed.as_mut().poll(&mut cx), Poll::Ready(error));
+    }
 
     #[test]
     fn divider_is_even_and_saturates() {
