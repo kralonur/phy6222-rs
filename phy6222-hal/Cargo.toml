@@ -47,7 +47,7 @@ xip = ["rom-boot"]
 ble-hci = ["dep:bt-hci", "time-driver"]
 
 [dependencies]
-phy6222-pac = { path = "../phy6222-pac", features = ["rt"] }
+phy6222-pac = { version = "0.1.0", path = "../phy6222-pac", features = ["rt"] }
 bt-hci = { version = "0.10", default-features = false, optional = true }
 defmt = { version = "1", optional = true }
 embassy-hal-internal = { version = "0.5", features = ["cortex-m", "prio-bits-2"] }

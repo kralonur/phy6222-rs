@@ -4,12 +4,10 @@
 //! IRK, security level, EDIV/Rand) across two 4 KB NOR flash sectors using an
 //! append-only, CRC-32-verified 64-byte log with atomic ping-pong compaction:
 //!
-//! - Normal updates append a single 64-byte record (up to 64 updates per sector
-//!   before compaction).
-//! - When the active sector fills up, live bonds are written to the inactive
-//!   sector with strictly higher sequence numbers before erasing the old sector,
-//!   so a power cut at any byte or erase boundary never loses previously stored
-//!   bonds.
+//! - Updates append in slot order. The initial log has 64 slots.
+//! - Compaction copies the live bonds to slots 1 onward of the other sector,
+//!   then writes a CRC-protected commit marker in slot 0 **last**. Only then
+//!   is the old sector erased. Recovery never merges the two snapshots.
 //!
 //! Generic over `embedded_storage::nor_flash::NorFlash`, working directly with
 //! [`crate::flash::Flash`] on hardware and in-memory NOR mocks in host tests.
@@ -27,6 +25,17 @@ pub const SLOTS_PER_SECTOR: usize = (SECTOR as usize) / RECORD_SIZE;
 const MAGIC: [u8; 4] = *b"BOND";
 const OP_UPSERT: u8 = 1;
 const OP_REMOVE: u8 = 2;
+// Distinguish uncommitted copies from the original, markerless log.
+const OP_COPY: u8 = 3;
+
+fn commit_marker(seq: u32) -> [u8; RECORD_SIZE] {
+    let mut buf = [0u8; RECORD_SIZE];
+    buf[..4].copy_from_slice(b"BCMT");
+    buf[4..8].copy_from_slice(&seq.to_le_bytes());
+    let crc = crc32(&buf[..60]);
+    buf[60..].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
 
 /// Stored BLE bond record for a single peer device.
 ///
@@ -95,6 +104,9 @@ impl BondRecord {
 pub enum BondError<E> {
     /// Sector offsets were unaligned, identical, or out of flash bounds.
     InvalidLayout,
+    /// Both legacy sectors have records but neither has a committed snapshot.
+    /// It is unsafe to infer which peers were deleted.
+    AmbiguousLog,
     /// Bond table already holds [`MAX_BONDS`] distinct peers.
     StoreFull,
     /// Underlying NOR flash read/write/erase error.
@@ -152,7 +164,7 @@ impl LogEntry {
             return None;
         }
         let op = buf[8];
-        if op != OP_UPSERT && op != OP_REMOVE {
+        if !matches!(op, OP_UPSERT | OP_REMOVE | OP_COPY) {
             return None;
         }
         let flags = buf[9];
@@ -207,9 +219,9 @@ impl<F: NorFlash> BondStore<F> {
     /// Opens an existing or blank dual-sector bond store at 4 KB-aligned NOR
     /// flash offsets `sector_a` and `sector_b`.
     ///
-    /// Replays all CRC-valid records in ascending sequence order, safely
-    /// ignoring torn writes and recovering seamlessly from interrupted
-    /// compactions.
+    /// Replays the newest committed sector, skipping torn writes. Before the
+    /// first compaction, accepts a single unmarked log (including legacy data).
+    /// Two unmarked logs with valid updates return [`BondError::AmbiguousLog`].
     pub fn open(mut flash: F, sector_a: u32, sector_b: u32) -> Result<Self, BondError<F::Error>> {
         let cap = flash.capacity() as u32;
         if sector_a == sector_b
@@ -222,48 +234,49 @@ impl<F: NorFlash> BondStore<F> {
         }
 
         let sectors = [sector_a, sector_b];
-        let mut entries: [Option<(usize, usize, LogEntry)>; SLOTS_PER_SECTOR * 2] = [None; SLOTS_PER_SECTOR * 2];
-        let mut entry_count = 0usize;
-        let mut next_erased = [0usize; 2];
+        let mut buf = [0u8; RECORD_SIZE];
+        let mut committed: Option<(usize, u32)> = None;
+        for (idx, &base) in sectors.iter().enumerate() {
+            flash.read(base, &mut buf)?;
+            let seq = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            // Two surviving commits are at most one sector of updates apart.
+            if buf == commit_marker(seq) && committed.is_none_or(|(_, prev)| seq.wrapping_sub(prev) as i32 > 0) {
+                committed = Some((idx, seq));
+            }
+        }
 
-        for (sec_idx, &base) in sectors.iter().enumerate() {
-            let mut slot_buf = [0u8; RECORD_SIZE];
+        let mut bonds = [None; MAX_BONDS];
+        let mut next_erased = [0; 2];
+        let (mut active, mut last_seq) = committed.unwrap_or((0, 0));
+        for (idx, &base) in sectors.iter().enumerate() {
+            if committed.is_some() && idx != active {
+                continue;
+            }
+            // Append order is physical slot order, even across sequence wrap.
             for slot in 0..SLOTS_PER_SECTOR {
-                flash.read(base + (slot * RECORD_SIZE) as u32, &mut slot_buf)?;
-                if !is_erased(&slot_buf) {
-                    next_erased[sec_idx] = slot + 1;
-                    if let Some(entry) = LogEntry::decode(&slot_buf) {
-                        entries[entry_count] = Some((sec_idx, slot, entry));
-                        entry_count += 1;
-                    }
+                flash.read(base + (slot * RECORD_SIZE) as u32, &mut buf)?;
+                if is_erased(&buf) {
+                    continue;
                 }
-            }
-        }
-
-        // Insertion-sort valid entries by ascending sequence number.
-        for i in 1..entry_count {
-            let cur = entries[i];
-            let cur_seq = cur.unwrap().2.seq;
-            let mut j = i;
-            while j > 0 && entries[j - 1].unwrap().2.seq > cur_seq {
-                entries[j] = entries[j - 1];
-                j -= 1;
-            }
-            entries[j] = cur;
-        }
-
-        let mut bonds: [Option<BondRecord>; MAX_BONDS] = [None; MAX_BONDS];
-        let mut active = 0usize;
-        let mut last_seq = 0u32;
-
-        for item in entries[..entry_count].iter().flatten() {
-            let (sec_idx, _, entry) = *item;
-            active = sec_idx;
-            last_seq = entry.seq;
-            match entry.op {
-                OP_UPSERT => apply_upsert(&mut bonds, entry.record),
-                OP_REMOVE => apply_remove(&mut bonds, entry.record.addr_kind, &entry.record.addr),
-                _ => {}
+                next_erased[idx] = slot + 1;
+                let Some(entry) = LogEntry::decode(&buf) else {
+                    continue;
+                };
+                if committed.is_none() {
+                    if entry.op == OP_COPY {
+                        continue;
+                    }
+                    if last_seq != 0 && active != idx {
+                        return Err(BondError::AmbiguousLog);
+                    }
+                    active = idx;
+                }
+                last_seq = entry.seq;
+                if entry.op == OP_REMOVE {
+                    apply_remove(&mut bonds, entry.record.addr_kind, &entry.record.addr);
+                } else {
+                    apply_upsert(&mut bonds, entry.record);
+                }
             }
         }
 
@@ -321,16 +334,9 @@ impl<F: NorFlash> BondStore<F> {
         Ok(true)
     }
 
-    /// Erases both sectors and clears all stored bonds.
+    /// Commits an empty snapshot and erases the old bonds.
     pub fn clear(&mut self) -> Result<(), BondError<F::Error>> {
-        for base in self.sectors {
-            self.flash.erase(base, base + SECTOR)?;
-        }
-        self.bonds = [None; MAX_BONDS];
-        self.active = 0;
-        self.next_slot = 0;
-        self.last_seq = 0;
-        Ok(())
+        self.replace_sector([None; MAX_BONDS])
     }
 
     /// Consumes the store and returns the underlying NOR flash driver.
@@ -340,47 +346,48 @@ impl<F: NorFlash> BondStore<F> {
 
     fn append_entry(&mut self, op: u8, record: BondRecord) -> Result<(), BondError<F::Error>> {
         if self.next_slot >= SLOTS_PER_SECTOR {
-            self.compact()?;
+            self.replace_sector(self.bonds)?;
         }
         let seq = self.last_seq.wrapping_add(1).max(1);
         let entry = LogEntry { seq, op, record };
         let raw = entry.encode();
         let addr = self.sectors[self.active] + (self.next_slot * RECORD_SIZE) as u32;
+        // A failed write can leave a dirty slot. Never program it twice.
+        self.next_slot += 1;
         self.flash.write(addr, &raw)?;
         self.last_seq = seq;
-        self.next_slot += 1;
         Ok(())
     }
 
-    /// Compacts all live bonds into the inactive sector, then erases the old sector.
-    fn compact(&mut self) -> Result<(), BondError<F::Error>> {
-        let old = self.active;
-        let target = 1 - old;
-        let target_base = self.sectors[target];
+    fn replace_sector(&mut self, bonds: [Option<BondRecord>; MAX_BONDS]) -> Result<(), BondError<F::Error>> {
+        let old_base = self.sectors[self.active];
+        let target = 1 - self.active;
+        let base = self.sectors[target];
+        self.flash.erase(base, base + SECTOR)?;
 
-        self.flash.erase(target_base, target_base + SECTOR)?;
-
-        let mut slot = 0usize;
-        let mut seq = self.last_seq;
-        for record in self.bonds.iter().flatten() {
+        let generation = self.last_seq.wrapping_add(1).max(1);
+        let mut seq = generation;
+        let mut slot = 1;
+        for record in bonds.iter().flatten() {
             seq = seq.wrapping_add(1).max(1);
             let raw = LogEntry {
                 seq,
-                op: OP_UPSERT,
+                op: OP_COPY,
                 record: *record,
             }
             .encode();
-            self.flash.write(target_base + (slot * RECORD_SIZE) as u32, &raw)?;
+            self.flash.write(base + (slot * RECORD_SIZE) as u32, &raw)?;
             slot += 1;
         }
 
-        // Only erase the old sector after every live bond is durably written to target.
-        let old_base = self.sectors[old];
-        self.flash.erase(old_base, old_base + SECTOR)?;
-
+        // Publish only the complete snapshot. Even if cleanup fails, future
+        // appends and a reboot must agree on which sector is authoritative.
+        self.flash.write(base, &commit_marker(generation))?;
         self.active = target;
         self.next_slot = slot;
         self.last_seq = seq;
+        self.bonds = bonds;
+        self.flash.erase(old_base, old_base + SECTOR)?;
         Ok(())
     }
 }
@@ -443,12 +450,16 @@ mod tests {
 
     struct MemFlash {
         data: [u8; (SECTOR as usize) * 2],
+        write_budget: usize,
+        interrupt_erase: Option<u32>,
     }
 
     impl MemFlash {
         fn new() -> Self {
             Self {
                 data: [0xFF; (SECTOR as usize) * 2],
+                write_budget: usize::MAX,
+                interrupt_erase: None,
             }
         }
     }
@@ -474,17 +485,24 @@ mod tests {
         const ERASE_SIZE: usize = SECTOR as usize;
 
         fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+            if self.interrupt_erase == Some(from) {
+                // Power failed after erasing just the last record (possibly a tombstone).
+                self.data[to as usize - RECORD_SIZE..to as usize].fill(0xFF);
+                return Err(MockErr);
+            }
             self.data[from as usize..to as usize].fill(0xFF);
             Ok(())
         }
 
         fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
             let off = offset as usize;
-            for (dst, &src) in self.data[off..off + bytes.len()].iter_mut().zip(bytes) {
+            let n = bytes.len().min(self.write_budget);
+            self.write_budget -= n;
+            for (dst, &src) in self.data[off..off + n].iter_mut().zip(bytes) {
                 // NOR flash only clears 1 -> 0 bits.
                 *dst &= src;
             }
-            Ok(())
+            if n < bytes.len() { Err(MockErr) } else { Ok(()) }
         }
     }
 
@@ -596,6 +614,95 @@ mod tests {
         let store3 = BondStore::open(flash, 0, SECTOR).unwrap();
         assert_eq!(store3.len(), 3);
         assert_eq!(store3.find(1, &b3.addr), Some(&b3));
+    }
+
+    fn reopen(mut store: BondStore<MemFlash>) -> BondStore<MemFlash> {
+        store.flash.write_budget = usize::MAX;
+        store.flash.interrupt_erase = None;
+        BondStore::open(store.into_inner(), 0, SECTOR).unwrap()
+    }
+
+    #[test]
+    fn interrupted_copy_then_another_power_cut_preserves_both_peers() {
+        let a = sample_bond(1);
+        let b = sample_bond(2);
+        let mut store = BondStore::open(MemFlash::new(), 0, SECTOR).unwrap();
+        store.upsert(a).unwrap();
+        while store.next_slot < SLOTS_PER_SECTOR {
+            store.upsert(b).unwrap();
+        }
+
+        // Cut after copying A, during B, and during the final commit.
+        for budget in [RECORD_SIZE, RECORD_SIZE + 20, 2 * RECORD_SIZE + 20] {
+            store.flash.write_budget = budget;
+            assert_eq!(store.upsert(a), Err(BondError::Flash(MockErr)));
+            store = reopen(store);
+            assert_eq!(store.find(1, &b.addr), Some(&b));
+
+            // The next compaction loses power just after erasing its target.
+            while store.next_slot < SLOTS_PER_SECTOR {
+                store.upsert(a).unwrap();
+            }
+            store.flash.write_budget = 0;
+            assert_eq!(store.upsert(a), Err(BondError::Flash(MockErr)));
+            store = reopen(store);
+            assert_eq!(store.find(1, &a.addr), Some(&a));
+            assert_eq!(store.find(1, &b.addr), Some(&b));
+        }
+    }
+
+    #[test]
+    fn interrupted_old_sector_erase_cannot_revive_removed_peers() {
+        let a = sample_bond(1);
+        let b = sample_bond(2);
+        let mut store = BondStore::open(MemFlash::new(), 0, SECTOR).unwrap();
+        for old in [0, SECTOR, 0] {
+            store.upsert(a).unwrap();
+            while store.next_slot < SLOTS_PER_SECTOR - 1 {
+                store.upsert(b).unwrap();
+            }
+            store.remove(1, &a.addr).unwrap();
+            store.flash.interrupt_erase = Some(old);
+            assert_eq!(store.upsert(b), Err(BondError::Flash(MockErr)));
+            store = reopen(store);
+            assert_eq!(store.find(1, &a.addr), None);
+            assert_eq!(store.find(1, &b.addr), Some(&b));
+        }
+    }
+
+    #[test]
+    fn two_unmarked_legacy_logs_fail_closed() {
+        let mut store = BondStore::open(MemFlash::new(), SECTOR, 0).unwrap();
+        store.upsert(sample_bond(1)).unwrap();
+        let mut store = reopen(store);
+        assert_eq!(store.len(), 1);
+        let record = LogEntry {
+            seq: 2,
+            op: OP_UPSERT,
+            record: sample_bond(2),
+        };
+        store.flash.write(0, &record.encode()).unwrap();
+        assert!(matches!(
+            BondStore::open(store.into_inner(), 0, SECTOR),
+            Err(BondError::AmbiguousLog)
+        ));
+    }
+
+    #[test]
+    fn clear_survives_generation_wrap_and_interrupted_cleanup() {
+        let mut store = BondStore::open(MemFlash::new(), 0, SECTOR).unwrap();
+        store.last_seq = u32::MAX - 2;
+        store.clear().unwrap();
+        store.upsert(sample_bond(1)).unwrap();
+
+        // The new empty snapshot has generation 1. The old marker survives.
+        store.flash.interrupt_erase = Some(SECTOR);
+        assert_eq!(store.clear(), Err(BondError::Flash(MockErr)));
+        assert!(store.is_empty());
+        let mut store = reopen(store);
+        assert!(store.is_empty());
+        store.upsert(sample_bond(2)).unwrap();
+        assert_eq!(reopen(store).len(), 1);
     }
 
     #[test]

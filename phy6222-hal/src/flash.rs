@@ -6,7 +6,8 @@
 //! `--features xip` all flash-busy routines are pinned in `.ramfunc` (SRAM)
 //! and flush the XIP cache tags on exit.
 //!
-//! [`Flash`] implements the `embedded-storage` NOR flash traits.
+//! [`Flash`] implements the `embedded-storage` NOR flash traits. With `xip`,
+//! only the top two data sectors may be programmed or erased.
 
 use crate::pac;
 use crate::{Peri, peripherals, rom};
@@ -198,7 +199,7 @@ pub enum Error {
     Timeout,
     /// The flash did not set its write-enable latch.
     WriteEnable,
-    /// The flash refused to clear block protection.
+    /// The request overlaps the XIP image region or the flash refused to unlock.
     Protected,
     /// The ROM program routine returned a nonzero status.
     Program(i32),
@@ -278,8 +279,18 @@ fn read_unique_id_raw() -> Result<[u8; 8], Error> {
     })
 }
 
-/// The flash driver. Offsets are from the start of flash; any byte can be
-/// written (bits 1 -> 0 only), erase is per 4 KB sector.
+// link_xip.x and the ROM packer reserve the last two sectors for data.
+// Check the entire request before issuing any command, including an unlock.
+fn check_writable(offset: u32) -> Result<(), Error> {
+    if cfg!(feature = "xip") && offset < SIZE - 2 * SECTOR {
+        return Err(Error::Protected);
+    }
+    Ok(())
+}
+
+/// The flash driver. Offsets are from the start of flash. Writes clear bits
+/// (1 -> 0), erase is per 4 KB sector. With `xip`, offsets below `0x7E000`
+/// are read-only, including the boot table and SRAM load image.
 pub struct Flash<'d> {
     _p: PhantomData<&'d mut ()>,
 }
@@ -327,6 +338,9 @@ impl NorFlash for Flash<'_> {
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Error> {
         check_erase(self, from, to).map_err(Error::Request)?;
+        if from != to {
+            check_writable(from)?;
+        }
         for s in (from..to).step_by(SECTOR as usize) {
             erase_sector(s)?;
         }
@@ -338,6 +352,7 @@ impl NorFlash for Flash<'_> {
         if bytes.is_empty() {
             return Ok(());
         }
+        check_writable(offset)?;
         program(offset, bytes)
     }
 }
@@ -356,6 +371,27 @@ mod tests {
         assert_eq!(check_write(&flash, u32::MAX, 1), Err(NorFlashErrorKind::OutOfBounds));
         assert_eq!(check_erase(&flash, SIZE - 1, SIZE), Err(NorFlashErrorKind::NotAligned));
         assert_eq!(check_erase(&flash, SIZE - SECTOR, SIZE), Ok(()));
+    }
+
+    // Link the actual NorFlash methods on hosts without the chip's mask ROM.
+    #[cfg(all(feature = "xip", not(target_arch = "arm")))]
+    #[unsafe(no_mangle)]
+    extern "C" fn spif_write(_: u32, _: *mut u8, _: u32) -> i32 {
+        unreachable!("protected writes must not reach the ROM")
+    }
+
+    #[cfg(feature = "xip")]
+    #[test]
+    fn xip_rejects_entire_mutation_before_accessing_hardware() {
+        let mut flash = Flash { _p: PhantomData };
+        assert_eq!(flash.write(0x10100, &[0]), Err(Error::Protected));
+        assert_eq!(flash.write(0x7dfff, &[0, 0]), Err(Error::Protected));
+        assert_eq!(flash.erase(0, SIZE), Err(Error::Protected));
+        assert_eq!(flash.erase(0x7d000, 0x7f000), Err(Error::Protected));
+        assert_eq!(flash.erase(0, 0), Ok(()));
+        assert_eq!(flash.write(0, &[]), Ok(()));
+        assert_eq!(check_writable(0x7e000), Ok(()));
+        assert_eq!(check_writable(SIZE - 1), Ok(()));
     }
 
     #[test]

@@ -17,19 +17,19 @@ are bound at compile time with `bind_interrupts!`.
 | `uart`   | `BufferedUart` + `split()` (IRQ RX ring, async TX/RX) & lightweight polling `Uart` (`new` / `new_tx_only`, `fmt::Write`), UART0/UART1 | `BufferedUart` proven live on a smart scale; polling `Uart` untested |
 | `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
 | `ble`    | Blocking & async BLE 1M/2M/Coded (S=2/S=8) PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), BLE 5.x Extended Advertising (`ble::ext_adv`: `ADV_EXT_IND` + `AUX_ADV_IND` up to 255 B across 1M/2M/Coded + `scan_ext_once_async`), passive scan + AD parser, initiator (`CONNECT_IND`), Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control + PHY/encryption handshake), AES-CCM (`ble::ccm` backed by hardware `Aes`), dual-sector power-loss-safe flash bond store (`ble::bond`), hardware `RTLP`/`TRLP` Peripheral & Central connection engines (`ble::conn`), and dual-role `bt-hci` `Transport` (`ble::hci`, end-to-end verified with `trouble-host` 0.8 GATT Server + Central GATT Client + LESC pairing/bonding) | Compile & unit-tested; needs devboard validation |
-| `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits, `jedec_id()` & 64-bit `unique_id()` | Read/write/erase proven live on a smart scale; ID commands untested |
-| `aes`    | Hardware AES-128 single-block encryption | Proven live on a smart scale (Thread CCM*) |
-| `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Proven live on a smart scale |
+| `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits, `jedec_id()` & 64-bit `unique_id()` | Read/write/erase and JEDEC ID checked on a smart scale; unique ID untested |
+| `aes`    | Hardware AES-128 single-block encryption | Thread CCM* and two known-answer vectors passed on a smart scale |
+| `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Four samples varied on a smart scale; entropy quality unverified |
 | `wdt`    | `Watchdog`: 2–256 s, reset mode | Proven live on a smart scale |
-| `rtc`    | Read-only 24-bit RTC counter and wrap-safe elapsed ticks | Proven live on a smart scale |
+| `rtc`    | Read-only 24-bit RTC counter and wrap-safe elapsed ticks | Within 10% of a 20 ms TIM6 delay on a smart scale; not a precision calibration |
 | time     | `embassy-time` driver (feature `time-driver`, default): RTC clock, TIMER5 alarm | Proven live on a smart scale |
 | `i2c`    | Blocking and async master (`100/400 kHz`, repeated START, `embedded-hal(-async)`) & 7-bit `I2cSlave` (`listen_async` / `respond_to_read_async`) | Compile & unit-tested; needs devboard validation |
 | `spi`    | Blocking and async master (`SpiBus`, modes 0–3, DMA TX/RX & dual-channel full-duplex DMA) & `SpiSlave` | Compile & unit-tested; needs devboard validation |
 | `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` | Compile-checked; needs devboard validation |
 | `adc`    | `Adc`: async/blocking one-shot, 6 single-ended inputs + VDD + 3 differential pairs (`DiffChannel`), calibrated mV | Compile & unit-tested; needs devboard validation |
 | `voice`  | `Voice`: DMIC (digital mic) & AMIC (PGA analog mic) audio capture (8–64 kHz, PCM/A-law/µ-law/CVSD, ping-pong IRQ streaming) | Compile & unit-tested; needs devboard validation |
-| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM M2M & peripheral M2P/P2M across all 4 channels (`split()`, ch0 up to 2,047 items, ch1–3 up to 31 items, unsafe async: never leak a pending transfer) | Compile & unit-tested; needs devboard validation |
-| `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | Compile & unit-tested; needs devboard validation |
+| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM M2M & peripheral M2P/P2M across all 4 channels (`split()`, ch0 up to 2,047 items, ch1–3 up to 31 items, unsafe async: never leak a pending transfer) | 4,000 async SRAM transfers, cancellation and reuse passed on a smart scale; peripheral DMA untested |
+| `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | 20 ms async delay checked against RTC on a smart scale; other modes untested |
 | `qdec`   | Hardware quadrature decoder (X/Y/Z axes, 1×/2×/4×, optional index), polled & async | Compile & unit-tested; needs devboard validation |
 | `kscan`  | Hardware key matrix scanner (up to 11×12, compile-time row/col pins, ghost filter), polled & async | Compile & unit-tested; needs devboard validation |
 
@@ -128,7 +128,15 @@ second-stage bootloader copies the SRAM image to `0x1FFF1838` and jumps directly
 to `_app_start` with boot info in `r0` (`sys::boot_info()`).
 
 The XIP linker and ROM image packer reserve flash offsets `0x7E000..0x80000`
-for the BLE examples' two bond sectors. The self-test only reads flash IDs.
+for the BLE examples' two bond sectors. With `xip`, the flash driver allows
+writes and erases only in these sectors. SRAM builds retain full flash access.
+The self-test only reads flash IDs.
+
+Bond compaction commits the new sector before erasing the old one. A single
+legacy log is still readable. If both legacy sectors contain updates and
+neither has a commit marker, `BondStore::open` returns `AmbiguousLog` rather
+than risk restoring a deleted key. In that case erase both bond sectors and
+pair again.
 
 The mask ROM owns the vector table and dispatches interrupts through a RAM
 jump table at `0x1FFF0000`. `init` fills that table from the PAC's
