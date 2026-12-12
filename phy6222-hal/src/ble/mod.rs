@@ -301,6 +301,8 @@ pub enum Error {
     PayloadTooLong,
     /// Baseband did not report transmit completion within the safety timeout.
     TxTimeout,
+    /// Invalid extended advertising channel, primary PHY or secondary PDU/ADI.
+    InvalidExtendedAdvertising,
 }
 
 /// Legacy BLE 1M advertising PDU builder (`header + AdvA + AD structures`).
@@ -821,7 +823,16 @@ impl<'d> BleRadio<'d, Async> {
         Ok(Some((tx_done_us, pkt.rssi_dbm)))
     }
 
-    async fn tx_raw_async(&mut self, phy: BlePhy, rf_ch: u8, whiten_ch: u8, wire: &[u8]) -> Result<(), Error> {
+    // Prepare the radio and FIFO before the scheduled trigger so PHY setup
+    // doesn't move the secondary packet outside its advertised AuxPtr slot.
+    async fn tx_raw_async(
+        &mut self,
+        phy: BlePhy,
+        rf_ch: u8,
+        whiten_ch: u8,
+        wire: &[u8],
+        schedule: (u32, u32),
+    ) -> Result<(), Error> {
         bbll_stop();
         self.configure_ble_base(phy);
         apply_channel_regs_for(rf_ch);
@@ -835,6 +846,9 @@ impl<'d> BleRadio<'d, Async> {
                 ll_hw_clr_irq();
             }
             BLE_IRQ.clear();
+            if self.phy != BlePhy::Le1M {
+                self.configure_ble1m_base();
+            }
         });
 
         unsafe {
@@ -843,8 +857,16 @@ impl<'d> BleRadio<'d, Async> {
             ll_hw_set_stx();
             ll_hw_clr_irq();
             ll_hw_set_irq(LIRQ_MD);
-            ll_hw_trigger();
         }
+        let (base, target) = schedule;
+        let remaining = target
+            .checked_sub(fine_delta(fine_time(), base))
+            .ok_or(Error::TxTimeout)?;
+        sys::delay_us(remaining);
+        if fine_delta(fine_time(), base) >= target + 30 {
+            return Err(Error::TxTimeout);
+        }
+        unsafe { ll_hw_trigger() };
         let _irq = wait_bb_irq().await;
         core::mem::forget(_cleanup);
         Ok(())
@@ -864,9 +886,15 @@ impl<'d> BleRadio<'d, Async> {
         adi: ext_adv::AdvDataInfo,
         tx_power: Option<i8>,
     ) -> Result<(), Error> {
-        let sec_ch = aux_channel.min(36);
+        let aux = ext_adv::parse_ext_adv(aux_pdu.as_bytes())
+            .filter(|p| p.adv_addr.is_some() && p.adi == Some(adi))
+            .ok_or(Error::InvalidExtendedAdvertising)?;
+        if aux_channel > 36 || !matches!(primary_phy, BlePhy::Le1M | BlePhy::LeCodedS8) {
+            return Err(Error::InvalidExtendedAdvertising);
+        }
+        let sec_ch = aux_channel;
         let sample_ext = ext_adv::ExtAdvPdu::new_adv_ext_ind(
-            ext_adv::AdvMode::NonConnNonScan,
+            aux.mode,
             adi,
             ext_adv::AuxPtr {
                 channel: sec_ch,
@@ -876,18 +904,17 @@ impl<'d> BleRadio<'d, Async> {
             },
             tx_power,
         );
-        let step_us = ext_adv::primary_airtime_us(primary_phy, sample_ext.as_bytes().len()) + 500;
+        // Align all primary-to-secondary deltas to whole 30 µs slots.
+        let airtime = ext_adv::primary_airtime_us(primary_phy, sample_ext.as_bytes().len());
+        let step_us = (airtime + 500).next_multiple_of(30);
         let t_start = fine_time();
-        let aux_delay_us = step_us * 3 + 600;
+        let aux_delay_us = 500 + step_us * 3;
 
         for (idx, ch) in AdvChannel::ALL.iter().enumerate() {
-            if idx > 0 {
-                sys::delay_us(200);
-            }
-            let elapsed = fine_delta(fine_time(), t_start);
-            let offset_us = aux_delay_us.saturating_sub(elapsed).max(300);
+            let target = 500 + idx as u32 * step_us;
+            let offset_us = aux_delay_us - target;
             let ext_pdu = ext_adv::ExtAdvPdu::new_adv_ext_ind(
-                ext_adv::AdvMode::NonConnNonScan,
+                aux.mode,
                 adi,
                 ext_adv::AuxPtr {
                     channel: sec_ch,
@@ -897,21 +924,23 @@ impl<'d> BleRadio<'d, Async> {
                 },
                 tx_power,
             );
-            self.tx_raw_async(primary_phy, ch.rf_channel(), ch.ble_index(), ext_pdu.as_bytes())
-                .await?;
+            self.tx_raw_async(
+                primary_phy,
+                ch.rf_channel(),
+                ch.ble_index(),
+                ext_pdu.as_bytes(),
+                (t_start, target),
+            )
+            .await?;
         }
 
-        // Wait until the scheduled `AUX_ADV_IND` start time, then transmit on the secondary PHY/channel.
-        let elapsed = fine_delta(fine_time(), t_start);
-        if elapsed < aux_delay_us {
-            sys::delay_us(aux_delay_us - elapsed);
-        }
         let res = self
             .tx_raw_async(
                 secondary_phy,
                 ll::data_channel_rf_index(sec_ch),
                 sec_ch,
                 aux_pdu.as_bytes(),
+                (t_start, aux_delay_us),
             )
             .await;
         if self.phy != BlePhy::Le1M {
@@ -930,6 +959,9 @@ impl<'d> BleRadio<'d, Async> {
         primary_phy: BlePhy,
         timeout_us: u32,
     ) -> Option<RxPacket> {
+        if !matches!(primary_phy, BlePhy::Le1M | BlePhy::LeCodedS8) {
+            return None;
+        }
         let win = timeout_us.clamp(100, 65_000);
         bbll_stop();
         self.configure_ble_base(primary_phy);
@@ -943,6 +975,9 @@ impl<'d> BleRadio<'d, Async> {
                 ll_hw_clr_irq();
             }
             BLE_IRQ.clear();
+            if self.phy != BlePhy::Le1M {
+                self.configure_ble1m_base();
+            }
         });
 
         unsafe {
@@ -963,22 +998,30 @@ impl<'d> BleRadio<'d, Async> {
             }
             return None;
         }
-        let pkt = read_rx_packet()?;
+        let pkt = read_rx_packet();
+        if self.phy != BlePhy::Le1M {
+            self.configure_ble1m_base();
+        }
+        let pkt = pkt?;
         let ext = pkt.parse_ext_adv()?;
+        let adi = ext.adi?;
         let aux = ext.aux_ptr?;
-
-        // Wait until slightly before `AUX_ADV_IND` start, then open secondary RX window.
         let primary_air = ext_adv::primary_airtime_us(primary_phy, pkt.len);
-        let wait_us = aux.offset_us.saturating_sub(primary_air + 300);
-        let elapsed = fine_delta(fine_time(), rx_done_us);
-        if elapsed < wait_us {
-            sys::delay_us(wait_us - elapsed);
+        let delay = aux.offset_us.checked_sub(primary_air)?;
+        // Sleep cooperatively even for the largest 300 us-unit AuxPtr.
+        // Allow for both clocks drifting during the gap and radio setup.
+        let margin = 300 + delay / 1000;
+        let wait_us = delay.saturating_sub(margin);
+        let remaining = wait_us.saturating_sub(fine_delta(fine_time(), rx_done_us));
+        if remaining > 0 {
+            embassy_time::Timer::after_micros(u64::from(remaining)).await;
         }
 
-        let sec_win = match aux.phy {
-            BlePhy::LeCodedS2 | BlePhy::LeCodedS8 => 6_000,
-            BlePhy::Le1M | BlePhy::Le2M => 2_500,
-        };
+        let sec_win = 2 * margin
+            + match aux.phy {
+                BlePhy::LeCodedS2 | BlePhy::LeCodedS8 => 18_000,
+                BlePhy::Le1M | BlePhy::Le2M => 2_500,
+            };
         bbll_stop();
         self.configure_ble_base(aux.phy);
         apply_channel_regs_for(ll::data_channel_rf_index(aux.channel));
@@ -992,6 +1035,9 @@ impl<'d> BleRadio<'d, Async> {
                 ll_hw_clr_irq();
             }
             BLE_IRQ.clear();
+            if self.phy != BlePhy::Le1M {
+                self.configure_ble1m_base();
+            }
         });
 
         unsafe {
@@ -1013,7 +1059,7 @@ impl<'d> BleRadio<'d, Async> {
         if self.phy != BlePhy::Le1M {
             self.configure_ble1m_base();
         }
-        out
+        out.filter(|p| ext_adv::matches_aux(p.raw(), ext.mode, adi))
     }
 }
 

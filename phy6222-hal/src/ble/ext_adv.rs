@@ -443,6 +443,11 @@ pub fn parse_ext_adv(raw: &[u8]) -> Option<ParsedExtAdv<'_>> {
     })
 }
 
+/// Check the secondary PDU against the primary that led us here.
+pub(super) fn matches_aux(raw: &[u8], mode: AdvMode, adi: AdvDataInfo) -> bool {
+    parse_ext_adv(raw).is_some_and(|p| p.mode == mode && p.adi == Some(adi))
+}
+
 /// Estimates primary `ADV_EXT_IND` packet airtime in microseconds for scheduling
 /// `AuxPtr` offsets across Ch 37, 38, and 39.
 pub(super) const fn primary_airtime_us(phy: BlePhy, pdu_wire_len: usize) -> u32 {
@@ -450,14 +455,34 @@ pub(super) const fn primary_airtime_us(phy: BlePhy, pdu_wire_len: usize) -> u32 
     match phy {
         BlePhy::Le1M => (1 + total_bytes) * 8,
         BlePhy::Le2M => (2 + total_bytes) * 4,
-        BlePhy::LeCodedS2 => 80 + 256 + 16 + 24 + total_bytes * 16 + 6,
-        BlePhy::LeCodedS8 => 80 + 256 + 16 + 24 + total_bytes * 64 + 24,
+        // The access address is already in the fixed S=8 block.
+        BlePhy::LeCodedS2 => 376 + (total_bytes - 4) * 16 + 6,
+        BlePhy::LeCodedS8 => 376 + (total_bytes - 4) * 64 + 24,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn airtime_counts_access_address_once() {
+        assert_eq!(primary_airtime_us(BlePhy::Le1M, 10), 144);
+        assert_eq!(primary_airtime_us(BlePhy::Le2M, 10), 76);
+        assert_eq!(primary_airtime_us(BlePhy::LeCodedS2, 10), 590);
+        assert_eq!(primary_airtime_us(BlePhy::LeCodedS8, 10), 1232);
+    }
+
+    #[test]
+    fn rejects_unrelated_secondary_packets() {
+        let adi = AdvDataInfo { did: 3, sid: 2 };
+        let mode = AdvMode::Connectable;
+        let aux = ExtAdvPdu::new_aux_adv_ind([0; 6], false, mode, adi, None);
+        assert!(matches_aux(aux.as_bytes(), mode, adi));
+        assert!(!matches_aux(aux.as_bytes(), AdvMode::Scannable, adi));
+        assert!(!matches_aux(aux.as_bytes(), mode, AdvDataInfo { did: 4, ..adi }));
+        assert!(!matches_aux(&[0, 1, 0], mode, adi));
+    }
 
     #[test]
     fn aux_ptr_encodes_and_decodes_30us_and_300us_units_across_phys() {
