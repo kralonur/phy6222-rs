@@ -108,7 +108,8 @@ Examples:
 - Async DMA (including SPI DMA) borrows buffers and is `unsafe`. Once polled,
   complete or drop the future before reusing its resources. Never forget it.
   Cancellation drains memory copies or disables the peripheral DMA channel.
-  Hardware faults, blocking DMA timeouts and unacknowledged disables reset the SoC.
+  Blocking peripheral DMA timeouts return an error after channel shutdown.
+  Hardware faults, memory-copy timeouts and unacknowledged disables reset the SoC.
 - Voice reads return `Err(Overrun)` if capture overtakes the reader. Discard
   the destination contents and retry for a fresh frame.
 - TIM1–TIM4 are reserved for ROM/radio, TIM5 for Embassy. Do not reconfigure

@@ -195,7 +195,7 @@ pub struct Blocking;
 /// Interrupt-driven async mode marker for [`Dma`] and [`DmaChannel`].
 pub struct Async;
 
-/// Copy rejected before the DMA channel was started.
+/// DMA transfer error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
@@ -207,6 +207,8 @@ pub enum Error {
     NotInSram,
     /// The channel is active or its pending status could not be cleared.
     NotReady,
+    /// A blocking peripheral transfer timed out and was stopped.
+    Timeout,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -229,18 +231,21 @@ impl IrqState {
     }
 
     fn clear(&self) {
-        critical_section::with(|cs| {
+        let waiter = critical_section::with(|cs| {
             self.result.borrow(cs).set(None);
+            self.waker.borrow(cs).take()
         });
+        drop(waiter);
     }
 
     fn complete(&self, res: IrqResult) {
-        critical_section::with(|cs| {
+        let waiter = critical_section::with(|cs| {
             self.result.borrow(cs).set(Some(res));
-            if let Some(w) = self.waker.borrow(cs).take() {
-                w.wake();
-            }
+            self.waker.borrow(cs).take()
         });
+        if let Some(w) = waiter {
+            w.wake();
+        }
     }
 
     fn poll_result(&self, cx: &core::task::Context<'_>) -> Poll<IrqResult> {
@@ -355,7 +360,7 @@ impl<'d, M> DmaChannel<'d, M> {
             src.len() as u32,
             CTL_COPY_U8,
             0,
-            || {},
+            || None,
         )
     }
 
@@ -374,7 +379,7 @@ impl<'d, M> DmaChannel<'d, M> {
             src.len() as u32,
             CTL_COPY_U32,
             0,
-            || {},
+            || None,
         )
     }
 
@@ -394,7 +399,7 @@ impl<'d, M> DmaChannel<'d, M> {
             dst.len() as u32,
             CTL_FILL_U8,
             0,
-            || {},
+            || None,
         );
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
@@ -416,7 +421,7 @@ impl<'d, M> DmaChannel<'d, M> {
             dst.len() as u32,
             CTL_FILL_U32,
             0,
-            || {},
+            || None,
         );
         let _ = unsafe { core::ptr::read_volatile(pattern.as_ptr()) };
         res
@@ -429,6 +434,15 @@ impl<'d, M> DmaChannel<'d, M> {
     /// The caller must own the target peripheral and have enabled its hardware
     /// DMA TX request before calling this method.
     pub unsafe fn write_peripheral(&mut self, req: TxRequest, src: &[u8]) -> Result<(), Error> {
+        unsafe { self.write_timed(req, src, None) }
+    }
+
+    pub(crate) unsafe fn write_timed(
+        &mut self,
+        req: TxRequest,
+        src: &[u8],
+        timeout_us: Option<u64>,
+    ) -> Result<(), Error> {
         let src_addr = src.as_ptr() as usize;
         validate_buf(self.ch, src_addr, src.len())?;
         if src.is_empty() {
@@ -441,7 +455,7 @@ impl<'d, M> DmaChannel<'d, M> {
             src.len() as u32,
             CTL_M2P_U8,
             req.cfg_h_bits(),
-            || {},
+            || timeout_us,
         )
     }
 
@@ -452,14 +466,14 @@ impl<'d, M> DmaChannel<'d, M> {
     /// The caller must own the target peripheral and have enabled its hardware
     /// DMA RX request before calling this method.
     pub unsafe fn read_peripheral(&mut self, req: RxRequest, dst: &mut [u8]) -> Result<(), Error> {
-        unsafe { self.read_triggered(req, dst, || {}) }
+        unsafe { self.read_triggered(req, dst, || None) }
     }
 
     pub(crate) unsafe fn read_triggered(
         &mut self,
         req: RxRequest,
         dst: &mut [u8],
-        start: impl FnOnce(),
+        start: impl FnOnce() -> Option<u64>,
     ) -> Result<(), Error> {
         let dst_addr = dst.as_mut_ptr() as usize;
         validate_buf(self.ch, dst_addr, dst.len())?;
@@ -838,7 +852,7 @@ fn transfer_blocking(
     count: u32,
     ctl: u32,
     cfg_h_periph: u32,
-    start: impl FnOnce(),
+    start: impl FnOnce() -> Option<u64>,
 ) -> Result<(), Error> {
     let d = pac::DMAC;
     let bit = ch_bit(ch);
@@ -851,12 +865,42 @@ fn transfer_blocking(
     // Publish all buffer initialization and register writes before enabling DMA.
     cortex_m::asm::dmb();
     d.ch_en().write_value(we | bit);
-    start();
-
-    // From here, there is no path back to the caller without completion and
-    // acknowledgement of channel disable.
-    wait_for(ch, || d.raw_tfr().read() & bit != 0);
+    let timeout_us = start();
+    let result = if matches!(ctl, CTL_P2M_U8 | CTL_M2P_U8) {
+        wait_peripheral(bit, timeout_us)
+    } else {
+        wait_for(ch, || d.raw_tfr().read() & bit != 0);
+        Ok(())
+    };
+    // Even on timeout, retain the borrow until disable is acknowledged.
     finish_channel(ch);
+    result
+}
+
+fn wait_peripheral(bit: u32, timeout_us: Option<u64>) -> Result<(), Error> {
+    let d = pac::DMAC;
+    let mut polls = POLL_LIMIT;
+    let mut remaining = timeout_us.unwrap_or_default();
+    let mut last = crate::sys::fine_time();
+    while d.raw_tfr().read() & bit == 0 {
+        if d.raw_err().read() & bit != 0 {
+            crate::sys::reset();
+        }
+        if timeout_us.is_some() {
+            // A slow SPI block can span multiple 22-bit timer periods.
+            let now = crate::sys::fine_time();
+            remaining = remaining.saturating_sub(u64::from(crate::sys::fine_delta(now, last)));
+            last = now;
+            if remaining == 0 {
+                return Err(Error::Timeout);
+            }
+        } else {
+            polls -= 1;
+            if polls == 0 {
+                return Err(Error::Timeout);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1015,6 +1059,18 @@ mod tests {
         for ch in 1..4 {
             assert_eq!(max_len_for_channel(ch), MAX_COPY_LEN_CH1_3);
         }
+    }
+
+    #[test]
+    fn cancellation_releases_waiter_and_discards_late_completion() {
+        let st = IrqState::new();
+        let cx = Context::from_waker(Waker::noop());
+        assert_eq!(st.poll_result(&cx), Poll::Pending);
+        st.clear();
+        assert!(critical_section::with(|cs| st.waker.borrow(cs).take().is_none()));
+        st.complete(IrqResult::Done);
+        st.clear();
+        assert_eq!(st.poll_result(&cx), Poll::Pending);
     }
 
     #[test]

@@ -372,7 +372,14 @@ impl<'d, M> Spi<'d, M> {
             r.dmacr().write_value(0x01); // RDMAE
             r.ssienr().write_value(1);
             // Writing one dummy byte triggers `chunk.len()` SCK frames in Tmod::RX.
-            unsafe { dma_ch.read_triggered(req, chunk, || r.dr().write_value(0)) }.map_err(Error::Dma)?;
+            let budget = u64::from(self.timeout_us) + wire_time_us(sys::pclk_hz(), baud, chunk.len());
+            unsafe {
+                dma_ch.read_triggered(req, chunk, || {
+                    r.dr().write_value(0);
+                    Some(budget)
+                })
+            }
+            .map_err(blocking_dma_error)?;
             let start = sys::fine_time();
             while !is_idle(r)? {
                 if sys::fine_delta(sys::fine_time(), start) >= self.timeout_us {
@@ -531,7 +538,8 @@ impl<'d, M> Spi<'d, M> {
         let req = self.tx_dma_request();
         let max = dma_ch.max_len();
         for chunk in tx.chunks(max) {
-            unsafe { dma_ch.write_peripheral(req, chunk) }.map_err(Error::Dma)?;
+            let budget = u64::from(self.timeout_us) + wire_time_us(sys::pclk_hz(), baud, chunk.len());
+            unsafe { dma_ch.write_timed(req, chunk, Some(budget)) }.map_err(blocking_dma_error)?;
         }
 
         let start = sys::fine_time();
@@ -651,8 +659,19 @@ impl<'d, M> Spi<'d, M> {
 // DMA reports only block completion. Allow the entire wire time in
 // addition to the configured no-progress timeout.
 fn dma_deadline(timeout: Duration, divider: u32, bytes: usize) -> Duration {
+    timeout + Duration::from_micros(wire_time_us(sys::pclk_hz(), divider, bytes))
+}
+
+fn wire_time_us(pclk: u32, divider: u32, bytes: usize) -> u64 {
     let cycles = bytes as u64 * 8 * u64::from(divider);
-    timeout + Duration::from_micros((cycles * 1_000_000).div_ceil(u64::from(sys::pclk_hz())))
+    (cycles * 1_000_000).div_ceil(u64::from(pclk))
+}
+
+fn blocking_dma_error(error: dma::Error) -> Error {
+    match error {
+        dma::Error::Timeout => Error::Timeout,
+        other => Error::Dma(other),
+    }
 }
 
 fn divider(pclk: u32, sck: u32) -> u32 {
@@ -1130,6 +1149,18 @@ mod tests {
         assert_eq!(tx_failed.as_mut().poll(&mut cx), Poll::Ready(error));
         let mut rx_failed = pin!(try_join_dma(ready(error), async { panic!("TX must not start") }));
         assert_eq!(rx_failed.as_mut().poll(&mut cx), Poll::Ready(error));
+    }
+
+    #[test]
+    fn blocking_dma_budget_includes_slow_wire_time() {
+        assert_eq!(wire_time_us(16_000_000, 16, 2047), 16_376);
+        assert_eq!(wire_time_us(48_000_000, 2, 1), 1);
+        assert_eq!(wire_time_us(16_000_000, 65534, 2047), 32767 * 2047);
+        assert_eq!(blocking_dma_error(dma::Error::Timeout), Error::Timeout);
+        assert_eq!(
+            blocking_dma_error(dma::Error::NotReady),
+            Error::Dma(dma::Error::NotReady)
+        );
     }
 
     #[test]
