@@ -22,7 +22,7 @@
 //! # or with XIP flash execution:
 //! cargo build --release --example self_test --features xip
 //! python3 tools/phy6222_flash.py flash \
-//!     target/thumbv6m-none-eabi/release/examples/self_test --port /dev/ttyUSB0 --reset
+//!     ../target/thumbv6m-none-eabi/release/examples/self_test --port /dev/ttyUSB0 --reset
 //! ```
 #![no_std]
 #![no_main]

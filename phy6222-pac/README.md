@@ -16,9 +16,9 @@ registers the HAL uses, named after the SDK.
 For the generator and rustfmt versions used by CI:
 
 ```sh
-rustup toolchain install 1.98.0 --profile minimal --component rustfmt
-cargo +1.98.0 install --git https://github.com/embassy-rs/chiptool --rev f93815b3481d839471cd671407dbb1884ae29c88 --locked
-rustup run 1.98.0 ./gen.sh --check
+rustup toolchain install stable --profile minimal --component rustfmt
+cargo +stable install --git https://github.com/embassy-rs/chiptool --rev f93815b3481d839471cd671407dbb1884ae29c88 --locked
+rustup run stable ./gen.sh --check
 cargo test --locked
 ```
 

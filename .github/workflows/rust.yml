@@ -1,0 +1,24 @@
+name: Rust workspace
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Cortex-M build tools
+        run: |
+          rustup toolchain install stable --profile minimal --target thumbv6m-none-eabi --component clippy,rustfmt
+      - run: bash tools/check-rust.sh
+
+  registers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned register generator
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          cargo +stable install --git https://github.com/embassy-rs/chiptool --rev f93815b3481d839471cd671407dbb1884ae29c88 --locked
+      - run: rustup run stable ./phy6222-pac/gen.sh --check

@@ -7,7 +7,7 @@
 
 use crate::{Peri, pac, peripherals, rtc};
 
-/// Jitter entropy source. Implements `rand_core` 0.9 `RngCore`.
+/// Jitter entropy source. Implements `rand_core` 0.10 `Rng`.
 pub struct Rng<'d> {
     _p: Peri<'d, peripherals::RNG>,
 }
@@ -47,14 +47,19 @@ fn wait_rtc_ticks(n: u32) {
     while rtc::elapsed_ticks(t0, rtc::count()) < n {}
 }
 
-impl rand_core::RngCore for Rng<'_> {
-    fn next_u32(&mut self) -> u32 {
-        Rng::next_u32(self)
+impl rand_core::TryRng for Rng<'_> {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.next_u32())
     }
-    fn next_u64(&mut self) -> u64 {
-        u64::from(Rng::next_u32(self)) | (u64::from(Rng::next_u32(self)) << 32)
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(u64::from(self.next_u32()) | (u64::from(self.next_u32()) << 32))
     }
-    fn fill_bytes(&mut self, dst: &mut [u8]) {
-        Rng::fill_bytes(self, dst)
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.fill_bytes(dst);
+        Ok(())
     }
 }

@@ -72,6 +72,21 @@ checksum = "f63b3d6f0ef006d9b87a075705d6c142b03681ad34090659647f0e227c1c667f"
 dependencies = [
  "bt-hci-transport",
  "btuuid",
+ "embassy-sync 0.8.0",
+ "embedded-io",
+ "embedded-io-async",
+ "futures-intrusive",
+ "heapless",
+]
+
+[[package]]
+name = "bt-hci"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0048816dbf43511d51f46514fada281890aa0190ada5170cf7bbb66259b611e7"
+dependencies = [
+ "bt-hci-transport",
+ "btuuid",
  "defmt 1.2.0",
  "embassy-sync 0.8.0",
  "embedded-io",
@@ -840,7 +855,7 @@ dependencies = [
 name = "phy6222-hal"
 version = "0.1.0"
 dependencies = [
- "bt-hci",
+ "bt-hci 0.11.0",
  "cortex-m",
  "cortex-m-rt-macros",
  "critical-section",
@@ -859,7 +874,7 @@ dependencies = [
  "embedded-storage",
  "phy6222-pac",
  "portable-atomic",
- "rand_core 0.9.5",
+ "rand_core 0.10.1",
  "static_cell",
  "trouble-host",
 ]
@@ -869,6 +884,7 @@ name = "phy6222-pac"
 version = "0.1.0"
 dependencies = [
  "cortex-m",
+ "defmt 1.2.0",
 ]
 
 [[package]]
@@ -949,9 +965,9 @@ checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
 
 [[package]]
 name = "rand_core"
-version = "0.9.5"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "regex-automata"
@@ -1137,22 +1153,21 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "tracing-core"
-version = "0.1.36"
+version = "0.1.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 dependencies = [
- "once_cell",
  "valuable",
 ]
 
@@ -1192,7 +1207,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19a566cc37ceaff5cc2a6ff8cc02debd1ee6b95d59ced8830d005da8b080cbe9"
 dependencies = [
  "aes",
- "bt-hci",
+ "bt-hci 0.10.1",
  "cmac",
  "embassy-futures",
  "embassy-sync 0.8.0",

@@ -9,7 +9,7 @@
 //! ```sh
 //! cargo build --release --example ble_gatt --features ble-hci,xip
 //! python3 tools/phy6222_flash.py pack \
-//!     target/thumbv6m-none-eabi/release/examples/ble_gatt -o ble_gatt_xip.hex
+//!     ../target/thumbv6m-none-eabi/release/examples/ble_gatt -o ble_gatt_xip.hex
 //! ```
 
 use core::panic::PanicInfo;

@@ -42,7 +42,7 @@ class Phy6222FlashTests(unittest.TestCase):
             self.assertEqual(sum(raw) & 0xFF, 0)
 
     def test_parses_real_rom_boot_elf_if_present(self):
-        elf = Path(__file__).resolve().parents[1] / "target/thumbv6m-none-eabi/release/examples/blinky"
+        elf = Path(__file__).resolve().parents[2] / "target/thumbv6m-none-eabi/release/examples/blinky"
         if not elf.exists():
             self.skipTest("blinky rom-boot ELF not built")
         segs = pf.parse_elf32_segments(elf.read_bytes())

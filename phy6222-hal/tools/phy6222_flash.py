@@ -9,9 +9,9 @@ Works with any ELF built against `phy6222-hal` with `--features rom-boot`
 
   # 2. Pack into a PHY6222 ROM-bootable Intel HEX (or flash directly):
   python3 tools/phy6222_flash.py pack \\
-      target/thumbv6m-none-eabi/release/examples/blinky -o blinky.hex
+      ../target/thumbv6m-none-eabi/release/examples/blinky -o blinky.hex
   python3 tools/phy6222_flash.py flash \\
-      target/thumbv6m-none-eabi/release/examples/blinky --port /dev/ttyUSB0
+      ../target/thumbv6m-none-eabi/release/examples/blinky --port /dev/ttyUSB0
 """
 from __future__ import annotations
 

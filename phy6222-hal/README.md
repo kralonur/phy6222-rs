@@ -9,27 +9,29 @@ Structured like `embassy-nrf` and `embassy-rp`: `init` returns the
 peripheral singletons, drivers take them as `Peri<'d, T>`, and interrupts
 are bound at compile time with `bind_interrupts!`.
 
+Hardware tests used a smart scale based on the PHY6222.
+
 | Module   | Driver | Hardware status |
 |----------|--------|-----------------|
-| `sys`    | clocks (`16/32/48/64 MHz`, RC/XTAL 32 kHz), reset, delays, factory MAC/cal | 16 MHz + RC32k proven on a smart scale; 32/48/64 MHz & XTAL32k untested |
+| `sys`    | clocks (`16/32/48/64 MHz`, RC/XTAL 32 kHz), reset, delays, factory MAC/cal | 16 MHz + RC32k tested; 32/48/64 MHz & XTAL32k untested |
 | `power`  | `system_off`, `sleep_rtc_reset`, flash deep sleep, reset cause, retained regs | Compile & unit-tested; needs devboard validation |
-| `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O proven on a smart scale; async edges untested |
-| `uart`   | `BufferedUart` + `split()` (IRQ RX ring, async TX/RX) & lightweight polling `Uart` (`new` / `new_tx_only`, `fmt::Write`), UART0/UART1 | `BufferedUart` proven live on a smart scale; polling `Uart` untested |
-| `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Proven live on Thread network (smart scale) |
+| `gpio`   | `Input`, `Output`, `Flex`; pulls; async `wait_for_*`; `embedded-hal(-async)` | Basic I/O tested; async edges untested |
+| `uart`   | `BufferedUart` + `split()` (IRQ RX ring, async TX/RX) & lightweight polling `Uart` (`new` / `new_tx_only`, `fmt::Write`), UART0/UART1 | `BufferedUart` tested; polling `Uart` untested |
+| `radio`  | IEEE 802.15.4 with ISR Imm-ACK, CSMA, Frame Pending | Tested on a live Thread network |
 | `ble`    | Blocking & async BLE 1M/2M/Coded (S=2/S=8) PHY advertising TX/scannable (`SCAN_REQ`/`SCAN_RSP`), BLE 5.x Extended Advertising (`ble::ext_adv`: `ADV_EXT_IND` + `AUX_ADV_IND` up to 255 B across 1M/2M/Coded + `scan_ext_once_async`), passive scan + AD parser, initiator (`CONNECT_IND`), Link Layer core (`ble::ll`: CSA #1/#2, `CONNECT_IND`, LL control + PHY/encryption handshake), AES-CCM (`ble::ccm` backed by hardware `Aes`), dual-sector power-loss-safe flash bond store (`ble::bond`), hardware `RTLP`/`TRLP` Peripheral & Central connection engines (`ble::conn`), and dual-role `bt-hci` `Transport` (`ble::hci`, end-to-end verified with `trouble-host` 0.8 GATT Server + Central GATT Client + LESC pairing/bonding) | Compile & unit-tested; needs devboard validation |
-| `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits, `jedec_id()` & 64-bit `unique_id()` | Read/write/erase and JEDEC ID checked on a smart scale; unique ID untested |
-| `aes`    | Hardware AES-128 single-block encryption | Thread CCM* and two known-answer vectors passed on a smart scale |
-| `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.9 | Four samples varied on a smart scale; entropy quality unverified |
-| `wdt`    | `Watchdog`: 2–256 s, reset mode | Proven live on a smart scale |
-| `rtc`    | Read-only 24-bit RTC counter and wrap-safe elapsed ticks | Within 10% of a 20 ms TIM6 delay on a smart scale; not a precision calibration |
-| time     | `embassy-time` driver (feature `time-driver`, default): RTC clock, TIMER5 alarm | Proven live on a smart scale |
+| `flash`  | `Flash`: 512 KB SPI NOR, `embedded-storage` NOR traits, `jedec_id()` & 64-bit `unique_id()` | Read/write/erase and JEDEC ID checked; unique ID untested |
+| `aes`    | Hardware AES-128 single-block encryption | Thread CCM* and two known-answer vectors passed |
+| `rng`    | `Rng`: RC oscillator jitter entropy, `rand_core` 0.10 | Four samples varied; entropy quality unverified |
+| `wdt`    | `Watchdog`: 2–256 s, reset mode | Tested on hardware |
+| `rtc`    | Read-only 24-bit RTC counter and wrap-safe elapsed ticks | Within 10% of a 20 ms TIM6 delay; not a precision calibration |
+| time     | `embassy-time` driver (feature `time-driver`, default): RTC clock, TIMER5 alarm | Tested on hardware |
 | `i2c`    | Blocking and async master (`100/400 kHz`, repeated START, `embedded-hal(-async)`) & 7-bit `I2cSlave` (`listen_async` / `respond_to_read_async`) | Compile & unit-tested; needs devboard validation |
 | `spi`    | Blocking and async master (`SpiBus`, modes 0–3, DMA TX/RX & dual-channel full-duplex DMA) & `SpiSlave` | Compile & unit-tested; needs devboard validation |
 | `pwm`    | `Pwm`: six channels on any pin, 16-bit, `SetDutyCycle` | Compile-checked; needs devboard validation |
 | `adc`    | `Adc`: async/blocking one-shot, 6 single-ended inputs + VDD + 3 differential pairs (`DiffChannel`), calibrated mV | Compile & unit-tested; needs devboard validation |
 | `voice`  | `Voice`: DMIC (digital mic) & AMIC (PGA analog mic) audio capture (8–64 kHz, PCM/A-law/µ-law/CVSD, ping-pong IRQ streaming) | Compile & unit-tested; needs devboard validation |
-| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM M2M & peripheral M2P/P2M across all 4 channels (`split()`, ch0 up to 2,047 items, ch1–3 up to 31 items, unsafe async: never leak a pending transfer) | 4,000 async SRAM transfers, cancellation and reuse passed on a smart scale; peripheral DMA untested |
-| `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | 20 ms async delay checked against RTC on a smart scale; other modes untested |
+| `dma`    | Blocking & `DMAC` IRQ-driven async SRAM M2M & peripheral M2P/P2M across all 4 channels (`split()`, ch0 up to 2,047 items, ch1–3 up to 31 items, unsafe async: never leak a pending transfer) | 4,000 async SRAM transfers, cancellation and reuse passed; peripheral DMA untested |
+| `timer`  | Polled `Timer` & IRQ-driven `AsyncTimer` on TIM6 (4 MHz, one-shot/periodic/µs delay) | 20 ms async delay checked against RTC; other modes untested |
 | `qdec`   | Hardware quadrature decoder (X/Y/Z axes, 1×/2×/4×, optional index), polled & async | Compile & unit-tested; needs devboard validation |
 | `kscan`  | Hardware key matrix scanner (up to 11×12, compile-time row/col pins, ghost filter), polled & async | Compile & unit-tested; needs devboard validation |
 
@@ -53,16 +55,16 @@ cargo build --release --examples
 # Build & pack a standalone ROM-bootable image for any bare PHY6222/PHY6252 board:
 cargo build --release --example ble_beacon --features rom-boot
 python3 tools/phy6222_flash.py pack \
-    target/thumbv6m-none-eabi/release/examples/ble_beacon -o ble_beacon.hex
+    ../target/thumbv6m-none-eabi/release/examples/ble_beacon -o ble_beacon.hex
 
 # Build & pack a standalone XIP + trouble-host BLE 5.0 GATT server (~439 KB code space):
 cargo build --release --example ble_gatt --features ble-hci,xip
 python3 tools/phy6222_flash.py pack \
-    target/thumbv6m-none-eabi/release/examples/ble_gatt -o ble_gatt_xip.hex
+    ../target/thumbv6m-none-eabi/release/examples/ble_gatt -o ble_gatt_xip.hex
 
 # Or flash directly over UART (requires pyserial):
 python3 tools/phy6222_flash.py flash \
-    target/thumbv6m-none-eabi/release/examples/ble_beacon --port /dev/ttyUSB0 --reset
+    ../target/thumbv6m-none-eabi/release/examples/ble_beacon --port /dev/ttyUSB0 --reset
 ```
 
 ## Example

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Regenerate src/lib.rs and device.x from data/*.yaml. For byte-stable output:
-#   rustup toolchain install 1.98.0 --profile minimal --component rustfmt
-#   cargo +1.98.0 install --git https://github.com/embassy-rs/chiptool --rev f93815b3481d839471cd671407dbb1884ae29c88 --locked
-#   rustup run 1.98.0 ./phy6222-pac/gen.sh
+#   rustup toolchain install stable --profile minimal --component rustfmt
+#   cargo +stable install --git https://github.com/embassy-rs/chiptool --rev f93815b3481d839471cd671407dbb1884ae29c88 --locked
+#   rustup run stable ./phy6222-pac/gen.sh
 # Use --check to compare against the checked-in output instead of replacing it.
 set -euo pipefail
 cd "$(dirname "$0")"

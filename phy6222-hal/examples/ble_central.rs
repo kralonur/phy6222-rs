@@ -15,7 +15,7 @@
 //! ```sh
 //! cargo build --release --example ble_central --features ble-hci,xip
 //! python3 tools/phy6222_flash.py pack \
-//!     target/thumbv6m-none-eabi/release/examples/ble_central -o ble_central_xip.hex
+//!     ../target/thumbv6m-none-eabi/release/examples/ble_central -o ble_central_xip.hex
 //! ```
 
 use core::panic::PanicInfo;
